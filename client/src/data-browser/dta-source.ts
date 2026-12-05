@@ -1,7 +1,7 @@
 /**
  * The data browser's only view of dta-parser.
  *
- * {@link DtaSource} wraps a dta-parser 1.x reader with what the browser
+ * {@link DtaSource} wraps a dta-parser reader with what the browser
  * needs: the variables under the names the rest of the browser uses,
  * value-label tables keyed as before, whole typed columns for sorts,
  * filters, histograms and copies, and pages of cells with bounded strL
@@ -9,7 +9,7 @@
  * host, the reader thread, the step workers and the tests share one
  * adapter.
  *
- * dta-parser 1.x reads synchronously. The extension host opens a
+ * dta-parser reads synchronously. The extension host opens a
  * DtaSource for metadata only; data reads happen in worker threads
  * (row-reader-worker.ts, compute-worker.ts) on the descriptor the host
  * opened, or in-process where no worker bundle exists (unit tests).
@@ -20,20 +20,27 @@
 import {
     formatValue,
     isMissing,
+    missingCodes,
     missingValue,
     type Cell,
-    type Column,
     type DtaReader,
     type Missing,
     type MissingName,
+    type NumberColumn,
     type PreviewColumn,
+    type StringColumn,
 } from '@jbearak/dta-parser';
 import { openDtaFile } from '@jbearak/dta-parser/node';
 import { MISSING_LABEL_KEY_BASE, missing_label_key } from './label-keys.js';
 import { group_contiguous_runs } from './permuted-rows.js';
 
-export type { Cell, Column, Missing, MissingName };
+export type { Cell, Missing, MissingName };
 export { isMissing as is_missing };
+
+/** A whole column with missing codes available to numeric scans. */
+export type Column =
+    | (NumberColumn & { missing: Uint8Array })
+    | StringColumn;
 
 /** A variable, under the field names the browser has always used. */
 export interface BrowserVariable {
@@ -104,10 +111,14 @@ export function is_preview(
         && 'kind' in value;
 }
 
+const DEFAULT_GENERAL_FORMAT = /^(%[-~]?\d*)(?:\.0+)?(gc?)$/;
+
 /** `formatValue`, never throwing: a format it rejects shows the number. */
 export function format_number(value: number, format: string): string {
     try {
-        return formatValue(value, format);
+        // Keep Sight's R-style precision when Stata leaves it at zero.
+        const my_format = format.replace(DEFAULT_GENERAL_FORMAT, '$1.7$2');
+        return formatValue(value, my_format);
     } catch {
         return String(value);
     }
@@ -160,7 +171,13 @@ export class DtaSource {
      * source leaves a borrowed descriptor open.
      */
     static open(file: string | number): DtaSource {
-        return new DtaSource(openDtaFile(file));
+        const my_reader = openDtaFile(file);
+        try {
+            return new DtaSource(my_reader);
+        } catch (error) {
+            my_reader.close();
+            throw error;
+        }
     }
 
     /** Whole columns, in one pass over the file. */
@@ -168,7 +185,10 @@ export class DtaSource {
         const the_columns = this.reader.readColumns(col_indices);
         const the_by_index = new Map<number, Column>();
         col_indices.forEach((my_col, i) => {
-            the_by_index.set(my_col, the_columns[i]);
+            const my_column = the_columns[i];
+            the_by_index.set(my_col, my_column.kind === 'number'
+                ? { ...my_column, missing: missingCodes(my_column) }
+                : my_column);
         });
         return the_by_index;
     }

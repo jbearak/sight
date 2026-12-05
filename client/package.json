@@ -870,7 +870,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@jbearak/dta-parser": "^1.0.0",
+    "@jbearak/dta-parser": "^4.0.1",
     "@glideapps/glide-data-grid": "^6.0.3",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

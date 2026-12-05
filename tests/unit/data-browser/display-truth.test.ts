@@ -80,6 +80,9 @@ const AS_R: Row[] = [
     { what: '%9.0g as R shows it (seven digits)', type: 'double', format: '%9.0g', value: 1234567.891, mode: 'formats', shows: '1234568' },
     { what: '%9.0g keeps the leading zero, as R does', type: 'double', format: '%9.0g', value: 0.5, mode: 'formats', shows: '0.5' },
     { what: '%9.0g of a third', type: 'double', format: '%9.0g', value: 1 / 3, mode: 'formats', shows: '0.3333333' },
+    { what: '%12.0g keeps seven significant digits', type: 'double', format: '%12.0g', value: 1.234567890123, mode: 'formats', shows: '1.234568' },
+    { what: '%12g without a precision keeps seven significant digits', type: 'double', format: '%12g', value: 1.234567890123, mode: 'formats', shows: '1.234568' },
+    { what: '%~12.0gc keeps seven significant digits and commas', type: 'double', format: '%~12.0gc', value: 1234.567890123, mode: 'formats', shows: '1,234.568' },
     { what: '%10.0g of a large integer, whole', type: 'double', format: '%10.0g', value: 123456789012, mode: 'formats', shows: '123456789012' },
     { what: '%9.3g: three significant digits', type: 'double', format: '%9.3g', value: 3.14159, mode: 'formats', shows: '3.14' },
 ];
