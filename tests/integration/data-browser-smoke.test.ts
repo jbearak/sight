@@ -67,6 +67,21 @@ describe('data browser smoke test', () => {
         }
     });
 
+    it('preserves tagged missing codes in whole numeric columns', () => {
+        const my_file = open_fixture('missing_values_v118.dta');
+        try {
+            const my_column = my_file.read_columns([0]).get(0);
+            if (my_column?.kind !== 'number') {
+                throw new Error('Expected the x_double numeric column');
+            }
+            expect(Array.from(my_column.missing.slice(0, 6)))
+                .toEqual([1, 2, 3, 4, 27, 0]);
+            expect(my_column.values[5]).toBe(6);
+        } finally {
+            my_file.close();
+        }
+    });
+
     it('strL values arrive as strings', () => {
         const my_file = open_fixture('strl_test.dta');
         try {
