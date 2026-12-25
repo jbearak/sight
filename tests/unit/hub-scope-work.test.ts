@@ -3,16 +3,20 @@
 // graph parents again, and every forward call copied all symbols gathered so
 // far. These tests count that work instead of timing it, and pin the cases
 // where a skipped registration would go stale.
+import * as path from 'path';
 import { beforeEach, describe, expect, it } from 'bun:test';
+import { URI } from 'vscode-uri';
 import { DependencyGraph } from '../../src/dependency-graph';
 import { ForwardScopeResolver } from '../../src/forward-scope-resolver';
 import { ScopeResolver } from '../../src/scope-resolver';
 import type { ForwardCall, ForwardCallType } from '../../src/types';
 import { create_test_scope_resolver_logger } from '../test-logger';
 
-const ROOT_URI = 'file:///sight-hub-scope';
+// On Windows this adds the drive, which registered parent URIs carry too.
+const ROOT_PATH = path.resolve('/sight-hub-scope');
+const ROOT_URI = URI.file(ROOT_PATH).toString();
 const uri_of = (name: string): string => `${ROOT_URI}/${name}`;
-const path_of = (name: string): string => `/sight-hub-scope/${name}`;
+const path_of = (name: string): string => path.join(ROOT_PATH, name);
 
 function call(
     type: ForwardCallType, raw_path: string, line: number
@@ -56,7 +60,7 @@ class Project {
         this.forward_resolver.set_dependency_graph(this.graph);
         // Files under a root are served from the cache without a read, as
         // in a real workspace.
-        this.forward_resolver.set_workspace_roots(['/sight-hub-scope']);
+        this.forward_resolver.set_workspace_roots([ROOT_PATH]);
     }
 
     write(name: string, content: string): void {
@@ -278,7 +282,7 @@ describe('skipped registration never goes stale', () => {
         };
         await hit('child.do');
         expect(lookups).toBe(0);
-        project.scope_resolver.set_workspace_roots(['/sight-hub-scope']);
+        project.scope_resolver.set_workspace_roots([ROOT_PATH]);
         await hit('child.do');
         expect(lookups).toBe(1);
     });
