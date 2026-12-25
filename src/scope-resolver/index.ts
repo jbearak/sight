@@ -561,16 +561,22 @@ export class ScopeResolver {
     }
 
     /**
-     * Log a message through the logger interface or Logger singleton.
+     * Log debug detail through the logger interface or Logger singleton.
+     * One edit can reach this thousands of times, so the message is a
+     * callback: it is built only if something will read it.
      */
-    private log(message: string): void {
+    private log(message: () => string): void {
         if (this.logger) {
-            this.logger.log(message);
+            if (this.logger.log_enabled?.() ?? true) {
+                this.logger.log(message());
+            }
             return;
         }
 
         // Default: use Logger singleton for production, or console.debug for CLI/tests
-        logger.debug(message);
+        if (logger.is_enabled('debug')) {
+            logger.debug(message());
+        }
     }
 
     /**
@@ -1078,12 +1084,12 @@ export class ScopeResolver {
         const cached_entry = this.scope_cache.get(cache_key);
         if (cached_entry) {
             this.cache_metrics.scope.hits++;
-            this.log(`[resolve] Cache HIT for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
+            this.log(() => `[resolve] Cache HIT for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
             return cached_entry.resolved_scope;
         }
 
         this.cache_metrics.scope.misses++;
-        this.log(`[resolve] Cache MISS for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
+        this.log(() => `[resolve] Cache MISS for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
 
         const visited = new Set<string>();
         const the_chain: ScopeChainEntry[] = [];
@@ -2654,7 +2660,7 @@ export class ScopeResolver {
 
         // Cache-first mode: return cached entry without disk access if available
         if (options?.skip_disk_if_cached && cached) {
-            this.log(`[get_parsed_file] file_cache HIT for ${cache_key} (skip_disk_if_cached)`);
+            this.log(() => `[get_parsed_file] file_cache HIT for ${cache_key} (skip_disk_if_cached)`);
             this.cache_metrics.file.hits++;
             this.file_cache.touch(cache_key);
             if (!options?.skip_backward_registration) {
@@ -2680,7 +2686,7 @@ export class ScopeResolver {
                 cached.mtimeMs !== undefined && cached.mtimeMs === mtimeMs &&
                 cached.size !== undefined && cached.size === size) {
                 this.cache_metrics.file.hits++;
-                this.log(`[get_parsed_file] File cache HIT for ${uri} (mtime match, skipped read)`);
+                this.log(() => `[get_parsed_file] File cache HIT for ${uri} (mtime match, skipped read)`);
                 this.file_cache.touch(cache_key);
                 if (!options?.skip_backward_registration) {
                     this.upgrade_registration_on_cache_hit(
@@ -2717,7 +2723,7 @@ export class ScopeResolver {
                             fallback_cached.mtimeMs !== undefined && fallback_cached.mtimeMs === fallback_mtimeMs &&
                             fallback_cached.size !== undefined && fallback_cached.size === fallback_size) {
                             this.cache_metrics.file.hits++;
-                            this.log(`[get_parsed_file] File cache HIT for ${fallback_uri} (mtime match, skipped read)`);
+                            this.log(() => `[get_parsed_file] File cache HIT for ${fallback_uri} (mtime match, skipped read)`);
                             this.file_cache.touch(fallback_cache_key);
                             if (!options?.skip_backward_registration) {
                                 this.upgrade_registration_on_cache_hit(
@@ -2758,7 +2764,7 @@ export class ScopeResolver {
 
         if (actual_cached && actual_cached.content_hash === disk_hash) {
             this.cache_metrics.file.hits++;
-            this.log(`[get_parsed_file] File cache HIT for ${actual_uri} (hash match)`);
+            this.log(() => `[get_parsed_file] File cache HIT for ${actual_uri} (hash match)`);
             this.file_cache.touch(actual_cache_key);
             if (!options?.skip_backward_registration) {
                 this.upgrade_registration_on_cache_hit(
@@ -2772,14 +2778,14 @@ export class ScopeResolver {
                 actual_cached, content, disk_hash
             );
         } else if (actual_cached) {
-            this.log(`[get_parsed_file] File cache STALE for ${actual_uri} (cached hash=${actual_cached.content_hash}, disk hash=${disk_hash})`);
+            this.log(() => `[get_parsed_file] File cache STALE for ${actual_uri} (cached hash=${actual_cached.content_hash}, disk hash=${disk_hash})`);
             // New content observed without an invalidation event having
             // reached us: purge memo entries that embedded the previous
             // content (same rationale as the parse_file hash-change purge).
             this.forward_scope_resolver
                 ?.invalidate_forward_closure_for_uri?.(actual_uri);
         } else {
-            this.log(`[get_parsed_file] File cache MISS for ${actual_uri} (no entry)`);
+            this.log(() => `[get_parsed_file] File cache MISS for ${actual_uri} (no entry)`);
         }
 
         // 4. Parse and cache
@@ -3265,7 +3271,7 @@ export class ScopeResolver {
      *   registrations) via sync_backward_directive_dependencies.
      */
     invalidate_file_cache(uri: string, options?: { preserve_forward_call_relationships?: boolean; preserve_backward_directive_dependencies?: boolean }): void {
-        this.log(`[invalidate_file_cache] Invalidating file cache for ${uri}`);
+        this.log(() => `[invalidate_file_cache] Invalidating file cache for ${uri}`);
         // Keep the forward-closure memo in lockstep with scope_cache (#234).
         this.forward_scope_resolver?.invalidate_forward_closure_for_uri?.(uri);
         // Delete all file cache entries that start with this URI
@@ -3273,7 +3279,7 @@ export class ScopeResolver {
         let num_deleted = 0;
         for (const key of this.file_cache.keys()) {
             if (key === uri || key.startsWith(uri + '|')) {
-                this.log(`[invalidate_file_cache] Deleted cache key: ${key}`);
+                this.log(() => `[invalidate_file_cache] Deleted cache key: ${key}`);
                 this.file_cache.delete(key);
                 num_deleted++;
             }
@@ -3301,7 +3307,7 @@ export class ScopeResolver {
         // Also invalidate scope caches for all callers (forward call dependencies)
         // When a callee file changes, all files that call it need their scope cache invalidated
         const caller_set = this.reverse_deps.callee_to_callers.get(uri);
-        this.log(`[invalidate_file_cache] Invalidate callers for ${uri}. Caller set size: ${caller_set ? caller_set.size : 0}`);
+        this.log(() => `[invalidate_file_cache] Invalidate callers for ${uri}. Caller set size: ${caller_set ? caller_set.size : 0}`);
         if (caller_set) {
             for (const my_caller_uri of caller_set) {
                 // Use O(1) lookup via secondary index instead of O(N) scan
@@ -3545,7 +3551,7 @@ export class ScopeResolver {
 
         // Process added callees
         for (const [my_callee_uri, edges] of diff.added) {
-            this.log(`[update_reverse_dependencies] Added callee ${my_callee_uri} for caller ${caller_uri}`);
+            this.log(() => `[update_reverse_dependencies] Added callee ${my_callee_uri} for caller ${caller_uri}`);
             affected_callees.add(my_callee_uri);
             // Add to caller_to_callees
             let callee_map = this.reverse_deps.caller_to_callees.get(caller_uri);
@@ -3995,7 +4001,7 @@ export class ScopeResolver {
             this.backward_directive_children.set(parent_uri, children);
         }
         children.add(child_uri);
-        this.log(`[backward-deps] Registered: ${child_uri} depends on ${parent_uri}`);
+        this.log(() => `[backward-deps] Registered: ${child_uri} depends on ${parent_uri}`);
     }
 
     /**
@@ -4122,7 +4128,7 @@ export class ScopeResolver {
             // Collect for last_forward_calls (avoids second resolve_callee_uri call)
             the_stored.push({ call: my_call, resolved_uri: my_callee_uri });
 
-            this.log(`[forward-call-cache] Registered: ${caller_uri} calls ${my_callee_uri}`);
+            this.log(() => `[forward-call-cache] Registered: ${caller_uri} calls ${my_callee_uri}`);
         }
 
         // Store in caller_to_callees map (spec 5.1)

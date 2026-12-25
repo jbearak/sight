@@ -1490,6 +1490,11 @@ export interface CompletionRankingFactors {
 export interface ScopeResolverLogger {
   log(message: string): void;
   warn(message: string): void;
+  /**
+   * Whether `log` wants messages now. Asked before each message is
+   * built, so the answer may change at any time. Absent means always.
+   */
+  log_enabled?(): boolean;
 }
 // Forward Scope Resolution Types
 

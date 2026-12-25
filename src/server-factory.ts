@@ -19,6 +19,7 @@ import {
     WatchKind,
     type Disposable,
     type FileSystemWatcher,
+    type PublishDiagnosticsParams,
 } from 'vscode-languageserver/node';
 
 import { TextDocument } from 'vscode-languageserver-textdocument';
@@ -359,6 +360,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
     // Configuration settings
     let global_settings: StataLSPConfig = DEFAULT_SETTINGS;
     const document_settings: Map<string, Thenable<StataLSPConfig>> = new Map();
+    // Keys of `document_settings` whose resolved settings turn `debug` on.
+    const debug_scopes: Set<string> = new Set();
 
     // Shared project config loaded from sight.toml.
     let project_file_config: DeepPartial<StataLSPConfig> | undefined = undefined;
@@ -414,6 +417,17 @@ export async function create_server(options: ServerOptions): Promise<void> {
     const log_config_warning = (message: string): void => {
         connection.console.log(`Configuration warning: ${message}`);
     };
+
+    /**
+     * Publish diagnostics. The write fails when the client has gone; the
+     * library handles that for log messages but not here, where an
+     * unhandled rejection would crash the server.
+     */
+    function send_diagnostics(params: PublishDiagnosticsParams): void {
+        Promise.resolve(connection.sendDiagnostics(params)).catch(() => {
+            console.error('Sending diagnostics failed');
+        });
+    }
 
     function diagnostics_publish_allowed(uri: string): boolean {
         return editor_diagnostic_uris?.has(uri) ?? true;
@@ -657,6 +671,28 @@ export async function create_server(options: ServerOptions): Promise<void> {
     }
 
     /**
+     * Whether shared components should log their debug detail now. They
+     * serve every document at once, so any scope in use that turns
+     * `debug` on (a folder can do so on its own) turns it on for all.
+     */
+    function debug_logging_enabled(): boolean {
+        return server_capabilities.has_configuration_capability
+            ? debug_scopes.size > 0
+            : global_settings.debug === true;
+    }
+
+    /** Drop one scope's cached settings, or by default every scope's. */
+    function drop_document_settings(resource?: string): void {
+        if (resource === undefined) {
+            document_settings.clear();
+            debug_scopes.clear();
+        } else {
+            document_settings.delete(resource);
+            debug_scopes.delete(resource);
+        }
+    }
+
+    /**
      * Get document-specific settings or fall back to global settings.
      */
     function get_document_settings(resource: string): Promise<StataLSPConfig> {
@@ -698,6 +734,16 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 return build_non_capability_settings();
             });
             document_settings.set(resource, result);
+            // Subscribed before any caller, so the first log a caller
+            // causes already sees the new value. A result that a config
+            // change or a close has replaced meanwhile does not count.
+            const my_result = result;
+            void my_result.then((settings) => {
+                if (settings.debug === true &&
+                    document_settings.get(resource) === my_result) {
+                    debug_scopes.add(resource);
+                }
+            }, () => { /* The caller sees the rejection. */ });
         }
         return result as Promise<StataLSPConfig>;
     }
@@ -922,7 +968,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         rename_handler: null,
         get_document_settings,
         connection: {
-            sendDiagnostics: (params) => connection.sendDiagnostics(params),
+            sendDiagnostics: send_diagnostics,
             console: { log: (msg) => connection.console.log(msg) },
         },
     };
@@ -1126,7 +1172,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
             return;
         }
 
-        document_settings.clear();
+        drop_document_settings();
 
         if (!server_capabilities.has_configuration_capability) {
             global_settings = build_non_capability_settings();
@@ -1191,7 +1237,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
     ): Promise<void> {
         // --- Teardown stale state ---
         reset_workspace_indexing_state();
-        document_settings.clear();
+        drop_document_settings();
 
         // --- Update workspace roots ---
         if (folder_paths.length > 0) {
@@ -1470,7 +1516,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 const document_state = document_store.get(snapshot_uri);
 
                 if (!document_state) {
-                    connection.sendDiagnostics({ uri: snapshot_uri, diagnostics: [] });
+                    send_diagnostics({ uri: snapshot_uri, diagnostics: [] });
                     return;
                 }
 
@@ -1498,10 +1544,10 @@ export async function create_server(options: ServerOptions): Promise<void> {
                     }
                 } else {
                     if (!settings.diagnostics.enabled) {
-                        connection.sendDiagnostics({ uri: snapshot_uri, diagnostics: [] });
+                        send_diagnostics({ uri: snapshot_uri, diagnostics: [] });
                         return;
                     }
-                    connection.sendDiagnostics({
+                    send_diagnostics({
                         uri: snapshot_uri,
                         diagnostics: document_state.diagnostics
                     });
@@ -1563,7 +1609,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
             }
 
             // Initialize providers
-            diagnostics_provider = new DiagnosticsProvider(connection, debounce_manager);
+            diagnostics_provider = new DiagnosticsProvider(
+                { sendDiagnostics: send_diagnostics }, debounce_manager
+            );
             completion_provider = new CompletionProvider(
                 command_database,
                 { snippet_support: server_capabilities.has_snippet_support },
@@ -1579,6 +1627,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
             scope_resolver = new ScopeResolver({
                 log: (msg) => connection.console.log(msg),
                 warn: (msg) => connection.console.warn(msg),
+                log_enabled: debug_logging_enabled,
             }, {
                 read_file: async (uri: string) => {
                     // Prefer TextDocuments buffer for open files (Req 11.1)
@@ -1649,7 +1698,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
                     }
                 },
                 (message: string) => {
-                    connection.console.log(message);
+                    if (debug_logging_enabled()) {
+                        connection.console.log(message);
+                    }
                 },
                 scope_resolver || undefined
             );
@@ -1788,7 +1839,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         // bumps so it correctly supersedes an in-flight async resolution.
         const my_seq = ++config_change_seq;
         if (server_capabilities.has_configuration_capability) {
-            document_settings.clear();
+            drop_document_settings();
             void get_document_settings('').then((settings) => {
                 if (my_seq !== config_change_seq) {
                     // Superseded by a newer config event; let that one win.
@@ -1826,7 +1877,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         // URI-scoped config (a scoped backwardDependencies override must not
         // be re-synced under the global mode).
         const closed_document_settings = document_settings.get(e.document.uri);
-        document_settings.delete(e.document.uri);
+        drop_document_settings(e.document.uri);
         document_store.close(e.document.uri);
         debounce_manager.on_close(e.document.uri);
         workspace_indexer?.clear_buffer_directives(e.document.uri);
@@ -1882,7 +1933,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 // entries for closed documents accumulate.
                 if (closed_document_settings === undefined &&
                     documents.get(e.document.uri) === undefined) {
-                    document_settings.delete(e.document.uri);
+                    drop_document_settings(e.document.uri);
                 }
                 const my_applied = await scope_resolver
                     .resync_backward_directive_dependencies_from_disk(
