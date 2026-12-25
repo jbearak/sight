@@ -50,7 +50,10 @@ import { error_message } from './utils/error-message';
 import { RenameHandler } from './utils/file-rename-handler';
 import { ClientUriSpelling } from './utils/client-uri-spelling';
 import { Logger } from './utils/logger';
-import { is_resolvable_static_call } from './utils/file-path-utils';
+import {
+    create_turn_memo_resolve_fs,
+    is_resolvable_static_call,
+} from './utils/file-path-utils';
 import { DependencyGraph } from './dependency-graph';
 import { URI } from 'vscode-uri';
 import { canonical_fs_path, uri_to_fs_path } from './utils/fs-path';
@@ -1636,6 +1639,12 @@ export async function create_server(options: ServerOptions): Promise<void> {
             forward_scope_resolver.set_dependency_graph(dependency_graph);
 
             scope_resolver.set_forward_scope_resolver(forward_scope_resolver);
+            // One edit resolves the same calls once per linked file, so
+            // look each path up on disk once per event-loop callback.
+            const resolve_fs = create_turn_memo_resolve_fs();
+            dependency_graph.set_resolve_fs(resolve_fs);
+            scope_resolver.set_resolve_fs(resolve_fs);
+            forward_scope_resolver.set_resolve_fs(resolve_fs);
 
             rename_handler = new RenameHandler(
                 (file_path: string) => {

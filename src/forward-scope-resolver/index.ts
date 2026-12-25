@@ -232,8 +232,8 @@ export class ForwardScopeResolver {
     private scope_resolver: ScopeResolver;
     private default_config: ForwardScopeConfig;
     private workspace_roots: string[] = [];
-    // Injected filesystem for resolve_path_rich (for tests only).
-    // When undefined, resolve_path_rich uses the real Node fs.
+    // Injected filesystem for path resolution (a caching one, or a
+    // test's). When undefined, the real Node fs is used.
     private resolve_fs?: RichResolveFs;
 
     // #209/#234: switch for the caller-independent forward-closure memo.
@@ -506,7 +506,7 @@ export class ForwardScopeResolver {
 
     /**
      * Inject a filesystem implementation for `resolve_path_rich`.
-     * For testing only — production code leaves this undefined so
+     * The server and CLI pass one that remembers answers; without one,
      * `resolve_path_rich` uses the real Node `fs`.
      * Clears the forward-closure memo for the same reason as
      * `set_workspace_roots` (the fs steers path resolution, unkeyed).
@@ -1842,14 +1842,15 @@ export class ForwardScopeResolver {
         let final_fs_path = fs_path;
         let final_uri = uri;
         const paths_tried: string[] = [fs_path];
+        const resolve_fs = this.resolve_fs ?? fs;
 
         // Check if original path exists
-        if (!fs.existsSync(fs_path)) {
+        if (!resolve_fs.existsSync(fs_path)) {
             // Try .do fallback if original doesn't end with .do
             if (!fs_path.endsWith('.do')) {
                 const do_path = fs_path + '.do';
                 paths_tried.push(do_path);
-                if (fs.existsSync(do_path)) {
+                if (resolve_fs.existsSync(do_path)) {
                     final_fs_path = do_path;
                     final_uri = URI.file(do_path).toString();
                     // A file created later at the extensionless path would

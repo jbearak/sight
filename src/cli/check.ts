@@ -13,7 +13,10 @@ import { DependencyGraph } from '../dependency-graph';
 import { DocumentStore } from '../document-store';
 import { ForwardScopeResolver } from '../forward-scope-resolver';
 import { WorkspaceIndexer } from '../indexer';
-import { create_listing_cache_resolve_fs } from '../utils/file-path-utils';
+import {
+    create_listing_cache_resolve_fs,
+    create_turn_memo_resolve_fs,
+} from '../utils/file-path-utils';
 import { DiagnosticsProvider } from '../providers/diagnostics';
 import { ScopeResolver, scope_resolver_config_for } from '../scope-resolver';
 import { DEFAULT_SETTINGS } from '../server-handlers';
@@ -423,8 +426,10 @@ export async function build_check_context(
     forward_scope_resolver.set_workspace_roots([workspace_root]);
     // Every target resolves the calls of the files above it again, and
     // each case-aware resolution lists every directory on its path, so
-    // reuse a directory's listing while the directory is unchanged.
-    const resolve_fs = create_listing_cache_resolve_fs();
+    // reuse a directory's listing while the directory is unchanged, and
+    // check that it is unchanged once per event-loop callback.
+    const resolve_fs = create_turn_memo_resolve_fs(
+        create_listing_cache_resolve_fs());
     dependency_graph.set_resolve_fs(resolve_fs);
     scope_resolver.set_resolve_fs(resolve_fs);
     forward_scope_resolver.set_resolve_fs(resolve_fs);
