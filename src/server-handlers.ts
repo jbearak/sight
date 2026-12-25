@@ -288,7 +288,7 @@ export function create_completion_handler(
 ): (params: CompletionParams, token?: CancellationToken) => Promise<CompletionList> {
     return async (params: CompletionParams, token?: CancellationToken): Promise<CompletionList> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         // Wait for any pending document updates to ensure we have the latest state
         await deps.document_store.wait_for_update(params.textDocument.uri);
 
@@ -425,7 +425,7 @@ export function create_hover_handler(
 ): (params: HoverParams, token?: CancellationToken) => Promise<Hover | null> {
     return async (params: HoverParams, token?: CancellationToken): Promise<Hover | null> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
         const document_state = deps.document_store.get(params.textDocument.uri);
         if (!document_state || !deps.hover_provider) {
@@ -462,7 +462,7 @@ export function create_definition_handler(
 ): (params: DefinitionParams, token?: CancellationToken) => Promise<Definition | null> {
     return async (params: DefinitionParams, token?: CancellationToken): Promise<Definition | null> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
         const document_state = deps.document_store.get(params.textDocument.uri);
         if (!document_state || !deps.definition_provider) {
@@ -497,7 +497,7 @@ export function create_references_handler(
 ): (params: ReferenceParams, token?: CancellationToken) => Promise<Location[] | null> {
     return async (params: ReferenceParams, token?: CancellationToken): Promise<Location[] | null> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
         const document_state = deps.document_store.get(params.textDocument.uri);
         if (!document_state || !deps.references_provider) {
@@ -525,10 +525,10 @@ export function create_references_handler(
  */
 export function create_document_symbol_handler(
     deps: HandlerDependencies
-): (params: DocumentSymbolParams) => Promise<DocumentSymbol[]> {
-    return async (params: DocumentSymbolParams): Promise<DocumentSymbol[]> => {
+): (params: DocumentSymbolParams, token?: CancellationToken) => Promise<DocumentSymbol[]> {
+    return async (params: DocumentSymbolParams, token?: CancellationToken): Promise<DocumentSymbol[]> => {
         // Wait for any pending debounce to complete before reading state
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
 
         const document_state = deps.document_store.get(params.textDocument.uri);
