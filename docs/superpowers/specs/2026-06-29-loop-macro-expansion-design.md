@@ -21,6 +21,14 @@
   visible from their defining `local`/`global` statement line, not only after the
   loop's closing brace. This matches code that defines a constructed macro and
   references it later in the same loop body.
+- **R5.** A loop now expands its constructed names **before** its body is
+  walked, when the macro maps hold exactly the pre-loop macros, so the
+  snapshot that R2 introduced (and the pseudocode below shows) is not needed.
+  Copying every macro before each loop took quadratic time in long files. The
+  names are still injected after the walk. A body that defines a program keeps
+  the snapshot and the late expansion, because what its commands redefine can
+  depend on that program. The names produced are unchanged
+  (`tests/property/loop-macro-snapshot-equivalence.prop.test.ts`).
 
 ## Problem
 

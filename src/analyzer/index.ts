@@ -43,6 +43,7 @@ import {
     expand_loop_body,
     scan_macro_refs,
     BindingFrame,
+    ExpandedLoopMacro,
 } from './loop-expander';
 import { is_valid_identifier } from './option-argument-parser';
 import { whole_word_item } from '../utils/name-words';
@@ -2414,14 +2415,19 @@ export class SemanticAnalyzer {
         // stale pre-loop value would fabricate a specific name unrelated to any
         // runtime iteration.
         //
-        // Snapshot the pre-loop macros (cloning additional_definitions so body
-        // redefinitions cannot retroactively poison the fold) so the fold sees
-        // only macros visible before the loop, and expand AFTER the body is
-        // walked so a body-literal definition of the same concrete name remains
-        // the primary symbol.
+        // The fold must see only the macros visible before the loop, so expand
+        // BEFORE the body is walked, while the maps hold exactly those. Nothing
+        // has to be copied, and no write in the body can reach the fold. Inject
+        // the names AFTER the walk so a body-literal definition of the same
+        // concrete name remains the primary symbol.
+        //
+        // What the body's commands write also decides which names expand, and
+        // that depends on the programs defined so far. A body that defines a
+        // program itself (rare) must therefore expand after the walk, against
+        // a snapshot of the pre-loop macros.
         const can_expand =
             guaranteed && this.tokens != null && this.nonexec_conditional_depth === 0;
-        const pre_loop_macros = can_expand
+        const pre_loop_macros = can_expand && this.defines_program(node.body)
             ? this.snapshot_macro_maps(scoped_macros)
             : undefined;
         if (!guaranteed) {
@@ -2439,63 +2445,26 @@ export class SemanticAnalyzer {
             this.loop_iter_stack.push({ var: node.loopVar!, dynamic: !pushed });
         }
         try {
+            let the_expanded = can_expand && !pre_loop_macros
+                ? this.expand_loop(node, scoped_macros, symbols, current_scope)
+                : [];
+
             // Process loop body with the same scope (loop doesn't create new
             // scope). build_symbols_in_body tracks cd-nesting depth (issue #252).
             this.build_symbols_in_body(node.body, symbols, current_scope, all_scopes);
 
-            if (can_expand && pre_loop_macros && this.tokens) {
-                const the_expanded = expand_loop_body(
-                    node,
-                    this.tokens,
-                    this.loop_frames,
-                    pre_loop_macros,
-                    // Let the expander poison a helper that the loop body
-                    // reassigns via an analyzer-known macro-creating construct
-                    // (e.g. `levelsof ..., local(suffix)` or a Mata
-                    // `st_local("suffix", ...)`) before a later constructed name
-                    // interpolates it.
-                    (statement) => {
-                        const mata_redefs = this.get_mata_setter_redefinitions(
-                            statement
-                        );
-                        const names = mata_redefs.names;
-                        if (statement.type !== 'command') {
-                            return mata_redefs;
-                        }
-                        const the_writes = command_macro_writes(
-                            statement,
-                            this.macro_write_context(symbols, current_scope)
-                        );
-                        for (const my_write of the_writes.writes) {
-                            names.push({ scope: my_write.scope, name: my_write.name });
-                        }
-                        // `macro drop` clears global macros.
-                        for (const my_name of the_writes.dropped_globals) {
-                            names.push({ scope: 'global', name: my_name });
-                        }
-                        // A write or drop whose target name is known only
-                        // at run time (`` local(`i') ``, `macro drop _all`).
-                        const unknown =
-                            mata_redefs.unknown || the_writes.unknown_target;
-                        return { names, unknown };
-                    },
-                    { allow_maybe_unexecuted_ranges: this.nonexec_range_stack },
-                    // Iterators of enclosing DYNAMIC loops are rebound to unknown
-                    // runtime values, so a constructed name interpolating one
-                    // must stay unresolved rather than fold a stale pre-loop
-                    // value. An inner static loop reusing the name is excluded —
-                    // its static frame supplies the binding (see
-                    // `dynamic_iterator_shadow_set`).
-                    this.dynamic_iterator_shadow_set()
+            if (pre_loop_macros) {
+                the_expanded = this.expand_loop(
+                    node, pre_loop_macros, symbols, current_scope
                 );
-                for (const my_macro of the_expanded) {
-                    this.inject_expanded_macro(
-                        my_macro,
-                        symbols,
-                        current_scope,
-                        node_index
-                    );
-                }
+            }
+            for (const my_macro of the_expanded) {
+                this.inject_expanded_macro(
+                    my_macro,
+                    symbols,
+                    current_scope,
+                    node_index
+                );
             }
         } finally {
             if (!guaranteed) {
@@ -2526,6 +2495,71 @@ export class SemanticAnalyzer {
                 existing_iterator.iteration_dependent = true;
             }
         }
+    }
+
+    /**
+     * The concrete macros that `node`'s constructed names define, folded
+     * against `pre_loop_macros`. Called while this loop's frame is active.
+     */
+    private expand_loop(
+        node: ControlFlowNode,
+        pre_loop_macros: Pick<SymbolTable, 'localMacros' | 'globalMacros'>,
+        symbols: SymbolTable,
+        current_scope: ScopeInfo
+    ): ExpandedLoopMacro[] {
+        return expand_loop_body(
+            node,
+            this.tokens ?? [],
+            this.loop_frames,
+            pre_loop_macros,
+            // Let the expander poison a helper that the loop body
+            // reassigns via an analyzer-known macro-creating construct
+            // (e.g. `levelsof ..., local(suffix)` or a Mata
+            // `st_local("suffix", ...)`) before a later constructed name
+            // interpolates it.
+            (statement) => {
+                const mata_redefs = this.get_mata_setter_redefinitions(
+                    statement
+                );
+                const names = mata_redefs.names;
+                if (statement.type !== 'command') {
+                    return mata_redefs;
+                }
+                const the_writes = command_macro_writes(
+                    statement,
+                    this.macro_write_context(symbols, current_scope)
+                );
+                for (const my_write of the_writes.writes) {
+                    names.push({ scope: my_write.scope, name: my_write.name });
+                }
+                // `macro drop` clears global macros.
+                for (const my_name of the_writes.dropped_globals) {
+                    names.push({ scope: 'global', name: my_name });
+                }
+                // A write or drop whose target name is known only
+                // at run time (`` local(`i') ``, `macro drop _all`).
+                const unknown =
+                    mata_redefs.unknown || the_writes.unknown_target;
+                return { names, unknown };
+            },
+            { allow_maybe_unexecuted_ranges: this.nonexec_range_stack },
+            // Iterators of enclosing DYNAMIC loops are rebound to unknown
+            // runtime values, so a constructed name interpolating one
+            // must stay unresolved rather than fold a stale pre-loop
+            // value. An inner static loop reusing the name is excluded —
+            // its static frame supplies the binding (see
+            // `dynamic_iterator_shadow_set`).
+            this.dynamic_iterator_shadow_set()
+        );
+    }
+
+    /** True if `nodes` define a program at any depth. */
+    private defines_program(nodes: StataNode[]): boolean {
+        return nodes.some((my_node) => {
+            const the_body = nested_statements(my_node);
+            return my_node.type === 'program'
+                || (the_body !== undefined && this.defines_program(the_body));
+        });
     }
 
     /**
