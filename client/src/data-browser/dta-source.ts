@@ -23,6 +23,7 @@ import {
     missingCodes,
     missingValue,
     type Cell,
+    type DictionaryColumn,
     type DtaReader,
     type Missing,
     type MissingName,
@@ -34,7 +35,7 @@ import { openDtaFile } from '@jbearak/dta-parser/node';
 import { MISSING_LABEL_KEY_BASE, missing_label_key } from './label-keys.js';
 import { group_contiguous_runs } from './permuted-rows.js';
 
-export type { Cell, Missing, MissingName };
+export type { Cell, DictionaryColumn, Missing, MissingName };
 export { isMissing as is_missing };
 
 /** A whole column with missing codes available to numeric scans. */
@@ -180,10 +181,22 @@ export class DtaSource {
         }
     }
 
-    /** Whole columns, in one pass over the file. */
-    read_columns(col_indices: readonly number[]): Map<number, Column> {
-        const the_columns = this.reader.readColumns(col_indices);
-        const the_by_index = new Map<number, Column>();
+    /**
+     * Whole columns, in one pass over the file. With `'dictionary'`, a
+     * string column whose values repeat comes back as each distinct
+     * value once and a code per row.
+     */
+    read_columns(col_indices: readonly number[]): Map<number, Column>;
+    read_columns(
+        col_indices: readonly number[],
+        strings: 'dictionary'
+    ): Map<number, Column | DictionaryColumn>;
+    read_columns(
+        col_indices: readonly number[],
+        strings: 'plain' | 'dictionary' = 'plain'
+    ): Map<number, Column | DictionaryColumn> {
+        const the_columns = this.reader.readColumns(col_indices, { strings });
+        const the_by_index = new Map<number, Column | DictionaryColumn>();
         col_indices.forEach((my_col, i) => {
             const my_column = the_columns[i];
             the_by_index.set(my_col, my_column.kind === 'number'
