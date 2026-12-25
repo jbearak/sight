@@ -17,7 +17,9 @@ let root: string | undefined;
 
 /** A master file that runs every stage; every stage includes setup.do. */
 function make_linked_project(): string {
-    root = fs.realpathSync(
+    // `.native`, as the CLI spells its root: on Windows the plain form
+    // can keep a short name (`RUNNER~1`), and no call would match it.
+    root = fs.realpathSync.native(
         fs.mkdtempSync(path.join(os.tmpdir(), 'cli-path-lookups-')));
     fs.mkdirSync(path.join(root, 'stages'));
     const the_stages = Array.from(
