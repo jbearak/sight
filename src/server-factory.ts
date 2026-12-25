@@ -921,6 +921,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         dependency_graph: null,
         rename_handler: null,
         get_document_settings,
+        get_open_text: (uri) => documents.get(uri)?.getText(),
         connection: {
             sendDiagnostics: (params) => connection.sendDiagnostics(params),
             console: { log: (msg) => connection.console.log(msg) },
