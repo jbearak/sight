@@ -1,6 +1,6 @@
 import { Diagnostic, DiagnosticSeverity, Position, CancellationToken, Range } from 'vscode-languageserver';
 import { DocumentState } from '../document-store';
-import { LanguageContext, ContextDiagnostic, ContextRange } from '../context-tracker/types';
+import { ContextDiagnostic } from '../context-tracker/types';
 import {
     LexerError,
     LexerErrorCode,
@@ -27,13 +27,18 @@ import {
 } from '../scope-resolver';
 import { createHash } from 'crypto';
 import { DocumentDebounceManager } from '../utils/debounce-manager';
-import { get_line_text, get_line_count } from '../utils/line-utils';
+import { get_line_text } from '../utils/line-utils';
 import {
     type ProgramMacroWrites,
     global_writes_before,
     local_writes_before,
 } from '../analyzer/program-macro-writes';
 import { scope_program_macro_writes } from './program-macro-credit';
+import {
+    CLocalCalls,
+    EmbeddedRanges,
+    ExternalVariables,
+} from './diagnostic-lookups';
 import { find_end_diagnostics } from './end-diagnostics';
 import {
     format_out_of_scope_message,
@@ -176,27 +181,6 @@ export interface DiagnosticsConnection {
  * - Semantic Analyzer: undefined macros, undefined variables (heuristic)
  * - Context Tracker: unclosed mata/python blocks, mismatched delimiters
  */
-/**
- * True when another file defines the variable `name`, or one whose name
- * starts with it: Stata accepts an abbreviation of a variable name
- * (`su pri` for `price`), as the analyzer does for a file's own.
- */
-function has_external_variable(
-    symbols: SymbolTable,
-    name: string,
-    is_external_symbol: (symbol: { sourceUri?: string } | undefined) => boolean
-): boolean {
-    if (is_external_symbol(symbols.variables.get(name))) {
-        return true;
-    }
-    for (const [my_name, my_symbol] of symbols.variables) {
-        if (my_name.startsWith(name) && is_external_symbol(my_symbol)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 export class DiagnosticsProvider {
     private connection: DiagnosticsConnection;
     private debounce_manager: DocumentDebounceManager | null = null;
@@ -401,8 +385,11 @@ export class DiagnosticsProvider {
 
         const the_diagnostics: Diagnostic[] = [];
 
-        // Get all context ranges from cached context tracker
-        const the_context_ranges = document.context_tracker.get_all_context_ranges();
+        // Stata-specific diagnostics are suppressed in embedded language
+        // contexts, but structural errors (quotes, braces) are not.
+        const embedded_ranges = new EmbeddedRanges(
+            document.context_tracker.get_all_context_ranges()
+        );
 
         // Add lexer diagnostics (structural errors are always reported)
         // These come from DocumentStore's cached parse results
@@ -418,7 +405,7 @@ export class DiagnosticsProvider {
             if (my_diagnostic) {
                 // Check if this is a Stata-specific diagnostic in embedded context
                 if (this.is_stata_specific_error(my_error.code) &&
-                    this.is_in_embedded_context(my_error.range.start, the_context_ranges)) {
+                    embedded_ranges.contains(my_error.range.start)) {
                     continue;
                 }
                 the_diagnostics.push(my_diagnostic);
@@ -514,9 +501,24 @@ export class DiagnosticsProvider {
             return the_program_writes;
         };
 
+        const external_variables = new ExternalVariables(document.uri);
+        let the_c_local_calls: CLocalCalls | undefined;
+        const get_c_local_calls = (scope: ResolvedScope): CLocalCalls => {
+            the_c_local_calls ??= new CLocalCalls(
+                scope.symbols.programs, document);
+            return the_c_local_calls;
+        };
+
         for (const my_diagnostic of this.extract_semantic_diagnostics(document)) {
+            // Every path below drops an undefined symbol whose severity is
+            // off, as undefinedVariable is by default, so skip the lookups.
+            if (this.get_undefined_symbol_severity_setting(
+                    my_diagnostic.code, config) === 'off') {
+                continue;
+            }
+
             // Suppress Stata-specific semantic diagnostics in embedded contexts
-            if (this.is_in_embedded_context(my_diagnostic.range.start, the_context_ranges)) {
+            if (embedded_ranges.contains(my_diagnostic.range.start)) {
                 continue;
             }
 
@@ -549,16 +551,15 @@ export class DiagnosticsProvider {
                         resolved_scope.symbols,
                         my_diagnostic.code,
                         document.uri,
-                        reference_kind
+                        reference_kind,
+                        external_variables
                     )) {
                     continue;
                 }
 
                 if (my_diagnostic.code === StataDiagnosticCode.UNDEFINED_MACRO
-                    && this.is_c_local_from_resolved_program(
+                    && get_c_local_calls(resolved_scope).sets_before(
                         symbol_name,
-                        resolved_scope.symbols,
-                        document,
                         my_diagnostic.range.start.line
                     )) {
                     continue;
@@ -603,7 +604,8 @@ export class DiagnosticsProvider {
                             my_diagnostic.code,
                             call_site.effective_type,
                             document.uri,
-                            reference_kind
+                            reference_kind,
+                            external_variables
                         )) {
                         found_in_forward_call = true;
                         break;
@@ -816,7 +818,7 @@ export class DiagnosticsProvider {
         const indentation_diagnostics = this.indentation_analyzer.analyze(document, config);
         for (const my_indentation_diag of indentation_diagnostics) {
             // Skip indentation diagnostics in embedded contexts
-            if (!this.is_in_embedded_context(my_indentation_diag.range.start, the_context_ranges)) {
+            if (!embedded_ranges.contains(my_indentation_diag.range.start)) {
                 the_diagnostics.push(my_indentation_diag);
             }
         }
@@ -825,7 +827,7 @@ export class DiagnosticsProvider {
         const operator_sequence_diagnostics = this.operator_sequence_analyzer.analyze(document, config);
         for (const my_operator_diag of operator_sequence_diagnostics) {
             // Skip operator sequence diagnostics in embedded contexts
-            if (!this.is_in_embedded_context(my_operator_diag.range.start, the_context_ranges)) {
+            if (!embedded_ranges.contains(my_operator_diag.range.start)) {
                 the_diagnostics.push(my_operator_diag);
             }
         }
@@ -833,7 +835,7 @@ export class DiagnosticsProvider {
         // Add mixed logical operator diagnostics (e.g., 'x & y | z')
         const mixed_logical_diagnostics = this.mixed_logical_analyzer.analyze(document, config);
         for (const my_mixed_diag of mixed_logical_diagnostics) {
-            if (!this.is_in_embedded_context(my_mixed_diag.range.start, the_context_ranges)) {
+            if (!embedded_ranges.contains(my_mixed_diag.range.start)) {
                 the_diagnostics.push(my_mixed_diag);
             }
         }
@@ -842,7 +844,7 @@ export class DiagnosticsProvider {
         const chained_comparison_diagnostics =
             this.chained_comparison_analyzer.analyze(document, config);
         for (const my_chained_diag of chained_comparison_diagnostics) {
-            if (!this.is_in_embedded_context(my_chained_diag.range.start, the_context_ranges)) {
+            if (!embedded_ranges.contains(my_chained_diag.range.start)) {
                 the_diagnostics.push(my_chained_diag);
             }
         }
@@ -851,7 +853,7 @@ export class DiagnosticsProvider {
         const literal_macro_adjacency_diagnostics =
             this.literal_macro_adjacency_analyzer.analyze(document, config);
         for (const my_adjacency_diag of literal_macro_adjacency_diagnostics) {
-            if (!this.is_in_embedded_context(my_adjacency_diag.range.start, the_context_ranges)) {
+            if (!embedded_ranges.contains(my_adjacency_diag.range.start)) {
                 the_diagnostics.push(my_adjacency_diag);
             }
         }
@@ -860,7 +862,7 @@ export class DiagnosticsProvider {
         const empty_forvalues_range_diagnostics =
             this.empty_forvalues_range_analyzer.analyze(document, config);
         for (const my_range_diag of empty_forvalues_range_diagnostics) {
-            if (!this.is_in_embedded_context(my_range_diag.range.start, the_context_ranges)) {
+            if (!embedded_ranges.contains(my_range_diag.range.start)) {
                 the_diagnostics.push(my_range_diag);
             }
         }
@@ -1387,34 +1389,6 @@ export class DiagnosticsProvider {
     }
 
     /**
-     * Check if a diagnostic should be suppressed based on language context.
-     * Stata-specific diagnostics are suppressed in embedded language contexts,
-     * but structural errors (quotes, braces) are still reported.
-     */
-    private is_in_embedded_context(
-        position: Position,
-        context_ranges: ContextRange[]
-    ): boolean {
-        // Check if position is within any embedded context range
-        for (const my_range of context_ranges) {
-            const my_start = my_range.range.start;
-            const my_end = my_range.range.end;
-            
-            // Check if position is within this range
-            if ((position.line > my_start.line || 
-                 (position.line === my_start.line && position.character >= my_start.character)) &&
-                (position.line < my_end.line || 
-                 (position.line === my_end.line && position.character <= my_end.character))) {
-                // Position is within this range
-                if (my_range.context !== LanguageContext.STATA) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /**
      * Check if an error code represents a Stata-specific error.
      * Structural errors like unbalanced quotes/braces are not Stata-specific.
      */
@@ -1601,7 +1575,8 @@ export class DiagnosticsProvider {
         symbols: SymbolTable,
         diagnostic_code: StataDiagnosticCode,
         current_document_uri: string,
-        reference_kind: ReferenceKind
+        reference_kind: ReferenceKind,
+        external_variables: ExternalVariables
     ): boolean {
         const is_external_symbol = (
             symbol: { sourceUri?: string } | undefined
@@ -1623,7 +1598,7 @@ export class DiagnosticsProvider {
             if (reference_kind !== 'variable') {
                 return false;
             }
-            return has_external_variable(symbols, symbol_name, is_external_symbol);
+            return external_variables.has(symbols.variables, symbol_name);
         }
         return false;
     }
@@ -1727,7 +1702,8 @@ export class DiagnosticsProvider {
         diagnostic_code: StataDiagnosticCode,
         effective_type: 'do' | 'include',
         current_document_uri: string,
-        reference_kind: ReferenceKind
+        reference_kind: ReferenceKind,
+        external_variables: ExternalVariables
     ): boolean {
         const is_external_symbol = (
             symbol: { sourceUri?: string } | undefined
@@ -1750,7 +1726,7 @@ export class DiagnosticsProvider {
             if (reference_kind !== 'variable') {
                 return false;
             }
-            return has_external_variable(symbols, symbol_name, is_external_symbol);
+            return external_variables.has(symbols.variables, symbol_name);
         }
         return false;
     }
@@ -1763,44 +1739,6 @@ export class DiagnosticsProvider {
         symbols: SymbolTable
     ): boolean {
         return symbols.programs.has(program_name);
-    }
-
-    /**
-     * Check if a macro name is a c_local from a program in the resolved scope
-     * that was called before the diagnostic line.
-     * 
-     * This handles the case where:
-     * 1. The analyzer didn't have workspace symbols during analysis
-     * 2. But the scope resolver found the program via @lsp-done-by chain
-     * 3. The program has c_locals that should suppress the undefined macro warning
-     * 4. The program was called BEFORE the line where the macro is referenced
-     */
-    private is_c_local_from_resolved_program(
-        macro_name: string,
-        symbols: SymbolTable,
-        document: DocumentState,
-        diagnostic_line: number
-    ): boolean {
-        // Check each program in the resolved scope
-        for (const [prog_name, program] of symbols.programs) {
-            // Skip if program has no c_locals
-            if (!program.c_locals || program.c_locals.length === 0) {
-                continue;
-            }
-            
-            // Check if this macro is in the program's c_locals
-            if (!program.c_locals.includes(macro_name)) {
-                continue;
-            }
-            
-            // Check if this program was called in the document BEFORE the diagnostic line
-            // We need to verify the program was actually called, not just that it exists
-            if (this.was_program_called_before_line(prog_name, document, diagnostic_line)) {
-                return true;
-            }
-        }
-        
-        return false;
     }
 
     /**
@@ -1818,69 +1756,6 @@ export class DiagnosticsProvider {
             return global_writes_before(writes, macro_name, reference).length > 0;
         }
         return local_writes_before(writes, macro_name, reference).length > 0;
-    }
-
-    /**
-     * Check if a program was called in the document before a specific line.
-     * This ensures c_locals are only suppressed after the program call.
-     * 
-     * Case-sensitive: program names must match exactly, and prefix commands
-     * (quietly, capture, noisily) must be lowercase per Stata syntax.
-     */
-    private was_program_called_before_line(
-        program_name: string,
-        document: DocumentState,
-        before_line: number
-    ): boolean {
-        const line_count = get_line_count(document);
-        
-        // Only check lines before the diagnostic
-        for (let i = 0; i < before_line && i < line_count; i++) {
-            const line_trimmed = get_line_text(document, i).trim();
-            
-            // Skip empty lines and comments
-            if (line_trimmed === '' ||
-                line_trimmed.startsWith('*') ||
-                line_trimmed.startsWith('//')) {
-                continue;
-            }
-            
-            // Check if line starts with the program name (command position)
-            if (this.line_starts_with_program(line_trimmed, program_name)) {
-                return true;
-            }
-            
-            // Check for common prefixes (must be lowercase per Stata syntax)
-            const prefixes = ['quietly ', 'qui ', 'capture ', 'cap ', 'noisily ', 'noi ', 'nobreak ', 'break '];
-            for (const prefix of prefixes) {
-                if (line_trimmed.startsWith(prefix)) {
-                    const after_prefix = line_trimmed.slice(prefix.length).trim();
-                    if (this.line_starts_with_program(after_prefix, program_name)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        
-        return false;
-    }
-
-    /**
-     * Check if a line starts with a program name (case-sensitive).
-     * Matches: "programName", "programName ", "programName\t", "programName,"
-     */
-    private line_starts_with_program(line: string, program_name: string): boolean {
-        if (line === program_name) {
-            return true;
-        }
-        if (line.startsWith(program_name)) {
-            const next_char = line[program_name.length];
-            // Program call ends at whitespace, comma, or end of line
-            if (next_char === ' ' || next_char === '\t' || next_char === ',') {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
