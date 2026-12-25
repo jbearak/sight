@@ -4,7 +4,19 @@
  * configurable window, with backpressure handling and metrics tracking.
  */
 
+import type { CancellationToken, Disposable } from 'vscode-languageserver';
 import { logger } from './logger';
+
+/**
+ * Work scheduled for one document. The callback calls `parsed()` once the
+ * document is parsed, which releases waiting requests, and awaits the result
+ * before running diagnostics. The document may have changed again by then,
+ * so the callback must check. Requests are also released when the callback
+ * ends without calling it.
+ */
+export type ValidationCallback = (
+    parsed: () => Promise<void>
+) => Promise<void>;
 
 /**
  * Interface for debounce manager operations.
@@ -17,7 +29,7 @@ export interface DebounceManager {
     schedule_validation(
         uri: string,
         version: number,
-        callback: () => Promise<void>
+        callback: ValidationCallback
     ): void;
 
     /**
@@ -52,10 +64,12 @@ export interface DebounceManager {
     get_metrics(): DebounceMetrics;
 
     /**
-     * Wait for any pending debounce callback for the URI to complete.
-     * Resolves immediately if no debounce is pending.
+     * Wait until the newest scheduled update for the URI is parsed, starting
+     * it early unless edits are arriving in a fast burst. An edit that arrives meanwhile
+     * extends the wait to that edit's update. Resolves immediately if no
+     * update is pending, and as soon as `token` is cancelled.
      */
-    wait_for_debounce(uri: string): Promise<void>;
+    wait_for_debounce(uri: string, token?: CancellationToken): Promise<void>;
 
     /**
      * Dispose the debounce manager: cancel all pending timers,
@@ -83,6 +97,33 @@ interface ParseQueueItem {
 }
 
 /**
+ * The newest scheduled update of a document, from schedule_validation until
+ * it is parsed, and again while its diagnostics run.
+ */
+interface PendingUpdate {
+    /** When the debounce window ends, on the performance.now() clock. */
+    due_ms: number;
+    /** Whether a waiting request may start the update early. */
+    can_start_early: boolean;
+    is_started_early: boolean;
+    /** Begin the update now instead of when its timer fires. */
+    start: () => void;
+    /** Requests waiting for this update, including any it superseded. */
+    waiters: Set<() => void>;
+}
+
+/**
+ * A document that takes longer than this to parse starts an update early only
+ * after a pause in typing. About 1,000 lines parse in half this time. At 120
+ * ms between keys, a 5,000-line file is often edited again before its
+ * diagnostics are due, and each such early start is an extra parse.
+ */
+const SLOW_PARSE_MS = 20;
+
+/** The longest that older requests wait for the newest one to finish first. */
+const NEWEST_FIRST_LIMIT_MS = 100;
+
+/**
  * DocumentDebounceManager implements debouncing for document validation.
  *
  * Features:
@@ -105,9 +146,23 @@ export class DocumentDebounceManager implements DebounceManager {
     // Dispose flag — when true, schedule_validation is a no-op
     private disposed: boolean = false;
 
-    // Pending debounce promise tracking for wait_for_debounce
-    private pending_promises: Map<string, Promise<void>> = new Map();
-    private pending_resolvers: Map<string, () => void> = new Map();
+    // Updates that requests must wait for
+    private pending_updates: Map<string, PendingUpdate> = new Map();
+
+    // Updates parsed early whose diagnostics wait for the debounce window.
+    // Calling the function ends that wait.
+    private held_diagnostics: Map<string, () => void> = new Map();
+
+    // When each document's next update may start early, on the
+    // performance.now() clock. Set only once its last update got as far as
+    // its diagnostics: when edits come faster than that, an early start is
+    // an extra parse, because the next edit would have replaced the update
+    // before its timer fired. A burst of fast edits therefore costs at most
+    // one extra parse.
+    private early_from_ms: Map<string, number> = new Map();
+
+    // Requests being answered, by document
+    private running_requests: Map<string, Set<Promise<unknown>>> = new Map();
 
     // Metrics
     private metrics: DebounceMetrics = {
@@ -148,7 +203,7 @@ export class DocumentDebounceManager implements DebounceManager {
     schedule_validation(
         uri: string,
         version: number,
-        callback: () => Promise<void>
+        callback: ValidationCallback
     ): void {
         if (this.disposed) return;
 
@@ -159,47 +214,161 @@ export class DocumentDebounceManager implements DebounceManager {
             this.metrics.merged_parses++;
         }
 
-        // Cancel existing timer for this URI
-        this.cancel(uri);
+        // Replace any older update. Its waiters carry over: answering them
+        // now would answer from text older than they asked about.
+        const waiters = this.pending_updates.get(uri)?.waiters ?? new Set();
+        this.drop_scheduled_work(uri);
 
-        // Set up debounce promise tracking for wait_for_debounce
-        // Resolve any previous pending promise before creating a new one
-        const prev_resolver = this.pending_resolvers.get(uri);
-        if (prev_resolver) {
-            prev_resolver();
-        }
-        const promise = new Promise<void>((resolve) => {
-            this.pending_resolvers.set(uri, resolve);
-        });
-        this.pending_promises.set(uri, promise);
-
-        // Schedule new timer
-        const timer = setTimeout(() => {
+        const start = (): void => {
+            clearTimeout(this.pending_timers.get(uri));
             this.pending_timers.delete(uri);
-            // Capture the current resolver at timer-fire time so
-            // a concurrent schedule_validation can't steal it
-            const my_resolver = this.pending_resolvers.get(uri);
-            this.enqueue_parse(uri, version, async () => {
-                try {
-                    await callback();
-                } finally {
-                    if (my_resolver) {
-                        my_resolver();
-                        // Only clean up if we're still the
-                        // current resolver
-                        if (
-                            this.pending_resolvers.get(uri)
-                            === my_resolver
-                        ) {
-                            this.pending_resolvers.delete(uri);
-                            this.pending_promises.delete(uri);
-                        }
+            this.enqueue_parse(uri, version, () =>
+                this.run_update(uri, my_update, callback)
+            );
+        };
+        const now_ms = performance.now();
+        const early_from_ms = this.early_from_ms.get(uri) ?? Infinity;
+        this.early_from_ms.delete(uri);
+        const my_update: PendingUpdate = {
+            due_ms: now_ms + this.debounce_ms,
+            can_start_early: now_ms >= early_from_ms,
+            is_started_early: false,
+            start,
+            waiters,
+        };
+        this.pending_updates.set(uri, my_update);
+        this.pending_timers.set(uri, setTimeout(start, this.debounce_ms));
+    }
+
+    /**
+     * Internal: Run one update. Its waiters continue when it is parsed. Its
+     * diagnostics start no sooner than they would have without an early
+     * start, so an early start never causes an extra diagnostics run.
+     *
+     * Requests and diagnostics of one document take turns. Both resolve its
+     * cross-file scope; run together, each does the work and slows the
+     * other, while in turn the second reuses what the first cached.
+     */
+    private async run_update(
+        uri: string,
+        my_update: PendingUpdate,
+        callback: ValidationCallback
+    ): Promise<void> {
+        const start_ms = performance.now();
+        const early_by_ms = my_update.is_started_early
+            ? my_update.due_ms - start_ms
+            : 0;
+        let is_slow = false;
+        const release_waiters = (): boolean => {
+            // A newer update owns the waiters, or the document was closed
+            if (this.pending_updates.get(uri) !== my_update) return false;
+            this.resolve_waiters(uri);
+            return true;
+        };
+
+        try {
+            await callback(async () => {
+                if (!release_waiters()) return;
+                is_slow = performance.now() - start_ms > SLOW_PARSE_MS;
+                let is_due = true;
+                if (early_by_ms > 0 || this.running_requests.has(uri)) {
+                    // Give up the parse slot while only waiting. A running
+                    // request may itself wait for a newer update to get one.
+                    this.active_parses--;
+                    this.process_queue();
+                    if (early_by_ms > 0) {
+                        is_due = await this.hold_diagnostics(uri, early_by_ms);
                     }
+                    if (is_due && !is_slow) {
+                        this.early_from_ms.set(uri, performance.now());
+                    }
+                    await Promise.allSettled(
+                        this.running_requests.get(uri) ?? []
+                    );
+                    // Diagnostics can block the event loop, so let the
+                    // answers go out first
+                    await new Promise((resolve) => setImmediate(resolve));
+                    this.active_parses++;
+                } else if (!is_slow) {
+                    this.early_from_ms.set(uri, start_ms);
+                }
+                // Requests that arrive while diagnostics run wait for them
+                if (is_due && !this.pending_updates.has(uri) &&
+                    this.current_versions.has(uri)) {
+                    this.pending_updates.set(uri, my_update);
                 }
             });
-        }, this.debounce_ms);
+        } finally {
+            if (release_waiters() && is_slow) {
+                this.early_from_ms.set(
+                    uri, performance.now() + this.debounce_ms
+                );
+            }
+        }
+    }
 
-        this.pending_timers.set(uri, timer);
+    /**
+     * Internal: Resolve to true after `delay_ms`, or to false as soon as the
+     * document changes again, is closed, or the manager is disposed.
+     */
+    private hold_diagnostics(uri: string, delay_ms: number): Promise<boolean> {
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                this.held_diagnostics.delete(uri);
+                resolve(true);
+            }, delay_ms);
+            this.held_diagnostics.set(uri, () => {
+                clearTimeout(timer);
+                this.held_diagnostics.delete(uri);
+                resolve(false);
+            });
+        });
+    }
+
+    /**
+     * Internal: Let every request waiting on the URI continue. The newest
+     * goes first: after a burst of edits, it is the one the user still sees.
+     * The rest follow once a request has finished and cached the scope.
+     */
+    private resolve_waiters(uri: string): void {
+        const pending = this.pending_updates.get(uri);
+        if (!pending) return;
+        this.pending_updates.delete(uri);
+
+        const the_waiters = [...pending.waiters];
+        the_waiters.pop()?.();
+        const release_rest = (): void => {
+            for (const my_waiter of the_waiters) {
+                my_waiter();
+            }
+        };
+        if (the_waiters.length === 0) return;
+        const requests = this.running_requests.get(uri);
+        if (!requests) {
+            release_rest();
+            return;
+        }
+        // The request just released may not have come through run_request.
+        // Then the running ones can all be among the rest, and none would
+        // ever finish, so do not wait for them longer than this.
+        const timer = setTimeout(release_rest, NEWEST_FIRST_LIMIT_MS);
+        const release_now = (): void => {
+            clearTimeout(timer);
+            release_rest();
+        };
+        void Promise.race(requests).then(release_now, release_now);
+    }
+
+    /**
+     * Internal: Stop work scheduled for the URI, without releasing waiters.
+     */
+    private drop_scheduled_work(uri: string): void {
+        clearTimeout(this.pending_timers.get(uri));
+        this.pending_timers.delete(uri);
+        this.held_diagnostics.get(uri)?.();
+        this.parse_queue = this.parse_queue.filter(
+            (item) => item.uri !== uri
+        );
     }
 
     /**
@@ -217,14 +386,8 @@ export class DocumentDebounceManager implements DebounceManager {
                 `Parse queue full, dropping ${uri} v${version}`
             );
             this.metrics.dropped_parses++;
-            // Resolve the pending debounce promise so waiters
-            // are not left hanging
-            const resolve = this.pending_resolvers.get(uri);
-            if (resolve) {
-                resolve();
-                this.pending_resolvers.delete(uri);
-                this.pending_promises.delete(uri);
-            }
+            // Release waiters so they are not left hanging
+            this.resolve_waiters(uri);
             return;
         }
 
@@ -319,22 +482,8 @@ export class DocumentDebounceManager implements DebounceManager {
      * waiters are not left hanging.
      */
     cancel(uri: string): void {
-        const existing = this.pending_timers.get(uri);
-        if (existing) {
-            clearTimeout(existing);
-            this.pending_timers.delete(uri);
-        }
-        // Resolve any pending debounce promise
-        const resolve = this.pending_resolvers.get(uri);
-        if (resolve) {
-            resolve();
-            this.pending_resolvers.delete(uri);
-            this.pending_promises.delete(uri);
-        }
-        // Also remove from queue if pending
-        this.parse_queue = this.parse_queue.filter(
-            (item) => item.uri !== uri
-        );
+        this.drop_scheduled_work(uri);
+        this.resolve_waiters(uri);
     }
 
     /**
@@ -343,6 +492,7 @@ export class DocumentDebounceManager implements DebounceManager {
     on_close(uri: string): void {
         this.cancel(uri);
         this.current_versions.delete(uri);
+        this.early_from_ms.delete(uri);
     }
 
     /**
@@ -367,11 +517,53 @@ export class DocumentDebounceManager implements DebounceManager {
     }
 
     /**
-     * Wait for any pending debounce callback for the URI to complete.
-     * Resolves immediately if no debounce is pending (Req 10.3).
+     * Wait until the newest scheduled update for the URI is parsed.
+     * Resolves immediately if no update is pending (Req 10.3).
      */
-    wait_for_debounce(uri: string): Promise<void> {
-        return this.pending_promises.get(uri) ?? Promise.resolve();
+    async wait_for_debounce(
+        uri: string,
+        token?: CancellationToken
+    ): Promise<void> {
+        const pending = this.pending_updates.get(uri);
+        if (!pending || token?.isCancellationRequested) return;
+
+        // A full queue would drop an update now that its timer may still save
+        if (pending.can_start_early && this.pending_timers.has(uri) &&
+            this.parse_queue.length < this.MAX_QUEUE_LENGTH) {
+            pending.is_started_early = true;
+            pending.start();
+        }
+        await new Promise<void>((resolve) => {
+            let cancellation: Disposable | undefined = undefined;
+            const finish = (): void => {
+                // A newer update shares this set, so a cancelled request
+                // leaves nothing behind there either
+                pending.waiters.delete(finish);
+                cancellation?.dispose();
+                resolve();
+            };
+            pending.waiters.add(finish);
+            cancellation = token?.onCancellationRequested(finish);
+        });
+    }
+
+    /**
+     * Run a request on a document. Diagnostics that become due meanwhile
+     * start after it.
+     */
+    async run_request<T>(uri: string, answer: () => Promise<T>): Promise<T> {
+        const my_answer = answer();
+        const requests = this.running_requests.get(uri) ?? new Set();
+        this.running_requests.set(uri, requests);
+        requests.add(my_answer);
+        try {
+            return await my_answer;
+        } finally {
+            requests.delete(my_answer);
+            if (requests.size === 0) {
+                this.running_requests.delete(uri);
+            }
+        }
     }
 
     /**
@@ -396,12 +588,13 @@ export class DocumentDebounceManager implements DebounceManager {
         // Clear version tracking
         this.current_versions.clear();
 
-        // Resolve any pending debounce promises so waiters
-        // are not left hanging
-        for (const my_resolver of this.pending_resolvers.values()) {
-            my_resolver();
+        // Release waiting requests and held updates so none is left hanging
+        for (const my_uri of [...this.pending_updates.keys()]) {
+            this.resolve_waiters(my_uri);
         }
-        this.pending_resolvers.clear();
-        this.pending_promises.clear();
+        for (const my_end_hold of [...this.held_diagnostics.values()]) {
+            my_end_hold();
+        }
+        this.early_from_ms.clear();
     }
 }
