@@ -810,3 +810,94 @@ describe('DataBrowserPanel Copy Column', () => {
         expect(the_clipboard_writes).toEqual(['second']);
     });
 });
+
+describe('DataBrowserPanel column tiles', () => {
+    /** 6 variables; 2 and 4 are strLs. */
+    async function make_tile_panel() {
+        const { panel_like, posted } = await make_copy_panel();
+        const the_lengths_read: unknown[] = [];
+        panel_like.effective_perm = null;
+        panel_like.sidecar = { name: 'survey' };
+        panel_like.dta_file = {
+            nvar: 6, is_strl: (my_col: number) => my_col === 2 || my_col === 4,
+        };
+        panel_like.reader.read_text_lengths = async (
+            rows: unknown, columns: number[]
+        ) => {
+            the_lengths_read.push({ rows, columns });
+            return [0, 1, 2, 3].map(() => columns.map(() => 5));
+        };
+        return { panel_like, posted: posted as any[], the_lengths_read };
+    }
+
+    it('names the variables of cells it could not read', async () => {
+        const { panel_like, posted } = await make_tile_panel();
+        panel_like.reader.read_page = async () => ({
+            rows: [[{ raw: 1 }, { raw: null, pending: true }]],
+            rest: Promise.reject(new Error('EIO')),
+        });
+        await panel_like.handle_row_request({
+            type: 'requestRows', start: 0, count: 1,
+            columns: [1, 4], request_id: 'tiles_1',
+        });
+        expect(posted.map(my_m => my_m.type)).toEqual(['rowData', 'rowCells']);
+        expect(posted[1].columns).toEqual([4]);
+        expect(posted[1].rows[0][0].raw_display).toBe('(unreadable)');
+    });
+
+    it('answers a page of tiles it could not read', async () => {
+        const { panel_like, posted } = await make_tile_panel();
+        panel_like.reader.read_page = async () => {
+            throw new Error('EIO');
+        };
+        const my_request = { type: 'requestRows', start: 13, count: 13 };
+        await panel_like.handle_row_request({
+            ...my_request, columns: [1], request_id: 'tiles_1',
+        });
+        expect(posted).toEqual([{
+            type: 'rowsStale', start: 13, request_id: 'tiles_1', failed: true,
+        }]);
+        // A request for whole rows gets no answer, as before.
+        await panel_like.handle_row_request({
+            ...my_request, request_id: 'req_1',
+        });
+        expect(posted).toHaveLength(1);
+    });
+
+    it('measures texts in the order shown, strLs last', async () => {
+        const { panel_like, posted, the_lengths_read } =
+            await make_tile_panel();
+        panel_like.effective_perm = new Uint32Array([4, 3, 2, 1, 0]);
+        await panel_like.handle_message({
+            type: 'requestTextLengths', request_id: 'widths-0',
+            start: 1, count: 3,
+        });
+        const rows = { rows: new Uint32Array([3, 2, 1]) };
+        expect(the_lengths_read).toEqual([
+            { rows, columns: [0, 1, 3, 5] },
+            { rows, columns: [2, 4] },
+        ]);
+        expect(posted.map(my_m => [my_m.type, my_m.request_id, my_m.columns]))
+            .toEqual([
+                ['textLengths', 'widths-0', [0, 1, 3, 5]],
+                ['textLengths', 'widths-0', [2, 4]],
+            ]);
+    });
+
+    it('sends no lengths measured in an order no longer shown', async () => {
+        const { panel_like, posted, the_lengths_read } =
+            await make_tile_panel();
+        const my_read = panel_like.reader.read_text_lengths;
+        panel_like.reader.read_text_lengths = async (...the_args: any[]) => {
+            const my_lengths = await my_read(...the_args);
+            panel_like.view_generation += 1;
+            return my_lengths;
+        };
+        await panel_like.handle_message({
+            type: 'requestTextLengths', request_id: 'widths-0',
+            start: 0, count: 24,
+        });
+        expect(the_lengths_read).toHaveLength(1);
+        expect(posted).toEqual([]);
+    });
+});

@@ -108,7 +108,7 @@ and later.
 
 ## Features
 
-- **Virtualized grid**: Only visible rows are loaded into memory, so large datasets scroll smoothly
+- **Virtualized grid**: Only visible rows are loaded into memory, so large datasets scroll smoothly. In a dataset with more than 200 variables, only the columns on screen (and a few beside them) are loaded; the rest load as you scroll to them
 - **Column resizing**: Drag column borders to resize; widths are persisted across sessions
 - **Column visibility**: Hide/show columns from the column header context menu
 - **Value labels**: Toggle between raw values, formatted values, and value labels

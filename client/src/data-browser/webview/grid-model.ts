@@ -95,14 +95,35 @@ export function compute_sampled_value_width_px(
         );
     }
 
-    const my_adjusted_width = apply_type_width_adjustment(
-        variable,
-        my_longest_width
-    );
+    return compute_content_column_width_px(variable, my_longest_width);
+}
 
+function compute_content_column_width_px(
+    variable: VariableDescription,
+    content_width_px: number
+): number {
     return clamp_column_width(
-        my_adjusted_width
+        apply_type_width_adjustment(variable, content_width_px)
         + HEADER_HORIZONTAL_PADDING_PX
+    );
+}
+
+/**
+ * `compute_default_column_width` for samples whose longest text has
+ * `text_length` characters.
+ */
+export function compute_width_for_text_length(
+    variable: VariableDescription,
+    text_length: number
+): number {
+    return clamp_column_width(
+        Math.max(
+            compute_header_width_px(variable),
+            compute_content_column_width_px(
+                variable,
+                text_length * CONTENT_CHAR_WIDTH_PX
+            )
+        )
     );
 }
 
@@ -202,6 +223,14 @@ export function get_cell_display_value(
     if (typeof cell.raw === 'number') return String(cell.raw);
     const my_text = typeof cell.raw === 'string' ? cell.raw : '';
     return cell.truncated ? `${my_text}…` : my_text;
+}
+
+/** Which list of `TextLengthsMessage.lengths` holds a display's lengths. */
+export function text_length_mode(
+    show_labels: boolean,
+    show_formats: boolean
+): number {
+    return (show_labels ? 2 : 0) + (show_formats ? 1 : 0);
 }
 
 function label_for(

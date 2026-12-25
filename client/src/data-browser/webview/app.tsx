@@ -65,6 +65,11 @@ import {
     sort_priority_map,
 } from './sort-actions.js';
 import { visible_cell_damage } from './visible-cell-damage.js';
+import {
+    size_unmeasured_columns,
+    tiles_on_screen,
+    width_hints_from_lengths,
+} from './column-tiles.js';
 import type { CellValue, FilterEntry, SortKey } from '../types.js';
 
 const HEADER_HEIGHT_PX = 40;
@@ -282,8 +287,10 @@ export function App(): ReactElement {
     const {
         metadata,
         ensure_rows,
-        get_row,
+        get_cell,
         pages,
+        tile_grid,
+        text_lengths,
         vscode_api,
         sort,
         sort_pending,
@@ -295,6 +302,7 @@ export function App(): ReactElement {
         histograms,
         request_histogram,
         update_viewport,
+        show_tiles,
         restore_pending,
         restore_cancelling,
         cancel_restore,
@@ -329,6 +337,11 @@ export function App(): ReactElement {
         useState<ContextMenuState | null>(null);
     const [filter_editor, set_filter_editor] =
         useState<FilterEditorState | null>(null);
+    // Grid columns on screen, for a file read in column tiles.
+    const visible_columns_ref = useRef<{ first: number; count: number }>({
+        first: 0,
+        count: 0,
+    });
     const data_editor_ref = useRef<DataEditorRef>(null);
     const grid_shell_ref = useRef<HTMLDivElement>(null);
     const copy_state_ref = useRef<{
@@ -454,14 +467,46 @@ export function App(): ReactElement {
         };
     }, [metadata, vscode_api]);
 
+    // Pages of a file read in column tiles lack most columns' cells, so
+    // the host measures those for their default widths.
+    const measured_width_hints = useMemo(
+        () => metadata && tile_grid
+            ? width_hints_from_lengths(
+                metadata,
+                text_lengths,
+                show_labels,
+                show_formats
+            )
+            : null,
+        [metadata, tile_grid, text_lengths, show_labels, show_formats]
+    );
+
     const sampled_width_hints = useMemo(
-        () => collect_sampled_value_width_hints(
+        () => metadata && tile_grid && measured_width_hints
+            ? size_unmeasured_columns(
+                measured_width_hints,
+                text_lengths,
+                metadata,
+                tile_grid,
+                pages,
+                show_labels,
+                show_formats
+            )
+            : collect_sampled_value_width_hints(
+                metadata,
+                pages,
+                show_labels,
+                show_formats
+            ),
+        [
             metadata,
+            tile_grid,
+            measured_width_hints,
+            text_lengths,
             pages,
             show_labels,
-            show_formats
-        ),
-        [metadata, pages, show_labels, show_formats]
+            show_formats,
+        ]
     );
 
     useEffect(() => {
@@ -563,14 +608,29 @@ export function App(): ReactElement {
         [metadata, column_widths_by_name, hidden_columns]
     );
 
+    // Hiding or showing columns can put others on screen without the
+    // grid reporting a new visible region.
+    useEffect(() => {
+        if (!tile_grid) return;
+        const { first, count } = visible_columns_ref.current;
+        show_tiles(tiles_on_screen(tile_grid, visible_col_map, first, count));
+    }, [tile_grid, visible_col_map, show_tiles]);
+
     const column_names = useMemo(
         () => metadata?.variables.map(my_v => my_v.name) ?? [],
         [metadata]
     );
 
     useEffect(() => {
+        const { first, count } = visible_columns_ref.current;
         const my_damage = visible_cell_damage({
-            column_count: the_columns.length,
+            // All columns, or those on screen of a file with thousands.
+            ...(tile_grid
+                ? {
+                    first_column: first,
+                    column_count: Math.min(count, the_columns.length - first),
+                }
+                : { column_count: the_columns.length }),
             first_row: first_visible_row,
             row_count: visible_row_count,
             total_rows: nobs_effective ?? metadata?.nobs ?? 0,
@@ -579,6 +639,7 @@ export function App(): ReactElement {
         data_editor_ref.current?.updateCells(my_damage);
     }, [
         pages,
+        tile_grid,
         the_columns.length,
         first_visible_row,
         visible_row_count,
@@ -1139,17 +1200,15 @@ export function App(): ReactElement {
     };
 
     const get_cell_content = ([col, row]: Item): GridCell =>
-        cell_for(get_row(row), col);
+        cell_for(get_cell(row, visible_col_map[col]), col);
 
-    /** The cell shown in column `col` of a row with these values. */
+    /** The cell shown in column `col` for this value. */
     const cell_for = (
-        my_row: CellValue[] | undefined,
+        my_cell: CellValue | undefined,
         col: number
     ): GridCell => {
         const my_var_index =
             visible_col_map[col];
-        const my_cell =
-            my_row?.[my_var_index];
         const my_display = my_cell
             ? get_cell_display_value(
                 my_cell,
@@ -1182,11 +1241,15 @@ export function App(): ReactElement {
         };
     };
 
-    /** The row a copy reads: from the grid, or as fetched for it. */
-    const copy_row = (
+    /** A cell a copy reads: as fetched for it, or from the grid. */
+    const copy_cell = (
         row: number,
+        var_index: number,
         loaded: CopyRows | undefined
-    ): CellValue[] | undefined => loaded?.get(row) ?? get_row(row);
+    ): CellValue | undefined => {
+        const my_row = loaded?.get(row);
+        return my_row ? my_row[var_index] : get_cell(row, var_index);
+    };
 
     /**
      * The cells a copy takes: what the grid shows, except that a long
@@ -1204,9 +1267,6 @@ export function App(): ReactElement {
         for (let y = 0; y < rect.height; y++) {
             const my_row_cells: GridCell[] = [];
             const my_row = rect.y + y;
-            const my_values = my_row < my_rows
-                ? copy_row(my_row, loaded)
-                : undefined;
             for (let x = 0; x < rect.width; x++) {
                 const my_col = rect.x + x;
                 if (my_col < 0 || my_row >= my_rows) {
@@ -1216,9 +1276,9 @@ export function App(): ReactElement {
                     });
                     continue;
                 }
-                my_row_cells.push(cell_for(my_values, my_col));
                 const my_var_index = visible_col_map[my_col];
-                const my_value = my_values?.[my_var_index];
+                const my_value = copy_cell(my_row, my_var_index, loaded);
+                my_row_cells.push(cell_for(my_value, my_col));
                 if (my_value?.truncated && my_value.file_row !== undefined) {
                     the_full.push({
                         y,
@@ -1262,10 +1322,10 @@ export function App(): ReactElement {
         row: number,
         columns: readonly number[]
     ): boolean => {
-        const my_values = get_row(row);
-        if (!my_values) return false;
+        if (columns.length === 0) return get_row_view(row) !== undefined;
         for (const my_col of columns) {
-            if (my_values[visible_col_map[my_col]]?.pending) return false;
+            const my_cell = get_cell(row, visible_col_map[my_col]);
+            if (!my_cell || my_cell.pending) return false;
         }
         return true;
     };
@@ -1556,9 +1616,25 @@ export function App(): ReactElement {
                     }) => {
                         set_first_visible_row(my_range.y);
                         set_visible_row_count(my_range.height);
+                        // The row numbers are column -1.
+                        const my_first = Math.max(0, my_range.x);
+                        const my_count =
+                            my_range.x + my_range.width - my_first;
+                        visible_columns_ref.current = {
+                            first: my_first,
+                            count: my_count,
+                        };
                         update_viewport(
                             my_range.y,
-                            my_range.y + my_range.height + 10
+                            my_range.y + my_range.height + 10,
+                            tile_grid
+                                ? tiles_on_screen(
+                                    tile_grid,
+                                    visible_col_map,
+                                    my_first,
+                                    my_count
+                                )
+                                : []
                         );
                         ensure_rows(
                             my_range.y,

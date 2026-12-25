@@ -77,6 +77,15 @@ export type RowReaderRequest =
         rows: PageRows;
         col_start: number;
         col_end: number;
+        /** The variables to read, in place of the range. */
+        columns?: readonly number[];
+    }
+    | {
+        /** Longest text of each of `columns` in `rows`. */
+        id: number;
+        kind: 'textLengths';
+        rows: PageRows;
+        columns: readonly number[];
     }
     | {
         /** Whole values of strLs a page sent as previews (for copying). */
@@ -109,5 +118,6 @@ export type RowReaderReply =
         rows: CellValue[][];
     }
     | { id: number; ok: true; kind: 'fullText'; texts: string[] }
+    | { id: number; ok: true; kind: 'textLengths'; lengths: number[][] }
     | { id: number; ok: false; reason: 'changed' }
     | { id: number; ok: false; reason: 'failed'; message: string };
