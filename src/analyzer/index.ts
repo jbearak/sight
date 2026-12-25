@@ -3448,6 +3448,10 @@ export class SemanticAnalyzer {
         scopes: ScopeInfo[]
     ): boolean {
         let saw_unknown_setter = false;
+        // Macros given another definition by this pass. Their definitions
+        // are sorted once at the end: sorting after each setter costs
+        // O(n^2) when one name is set n times.
+        const the_redefined = new Set<MacroSymbol>();
 
         // Track whether we are inside a Mata block / inline expression:
         //   'inline'      — `mata: <expr>`, ends at the statement terminator
@@ -4046,7 +4050,7 @@ export class SemanticAnalyzer {
             const owning_scope =
                 this.find_enclosing_scope(scopes, token.range.start);
 
-            this.register_mata_macro(
+            const redefined = this.register_mata_macro(
                 macro_name,
                 scope,
                 name_token.range,
@@ -4054,6 +4058,14 @@ export class SemanticAnalyzer {
                 owning_scope,
                 symbols,
                 visibility_start
+            );
+            if (redefined) {
+                the_redefined.add(redefined);
+            }
+        }
+        for (const my_symbol of the_redefined) {
+            my_symbol.additional_definitions?.sort((a, b) =>
+                this.compare_ranges(a.location.range, b.location.range)
             );
         }
         return saw_unknown_setter;
@@ -4064,7 +4076,8 @@ export class SemanticAnalyzer {
      * First-definition-wins: if this token-only definition appears earlier
      * than the current primary, promote it and move the old primary into
      * `additional_definitions`; otherwise record it as an additional
-     * definition in source order.
+     * definition. Returns the macro that gained an additional definition,
+     * if any: the caller puts those in source order.
      */
     /**
      * Maintain the compatibility flat view `symbols.localMacros` after a
@@ -4125,14 +4138,14 @@ export class SemanticAnalyzer {
         owning_scope: ScopeInfo,
         symbols: SymbolTable,
         visibility_start?: { line: number; character: number }
-    ): void {
+    ): MacroSymbol | undefined {
         // System globals (e.g. `S_DATE`) are always defined. Registering a
         // forward-only symbol for an `st_global("S_DATE", ...)` setter would
         // shadow the `is_system_global` fallback in `is_macro_defined` and
         // make an EARLIER `$S_DATE` reference report as undefined. Leave them
         // to the fallback.
         if (scope === 'global' && this.is_system_global(name)) {
-            return;
+            return undefined;
         }
 
         // Locals get scoped identity (issue #261): existence/promotion is
@@ -4162,7 +4175,7 @@ export class SemanticAnalyzer {
             if (scope === 'local') {
                 this.publish_flat_local(symbols, owning_scope, new_symbol);
             }
-            return;
+            return undefined;
         }
 
         if (this.is_mata_definition_before(definition_line, range, existing)) {
@@ -4172,7 +4185,6 @@ export class SemanticAnalyzer {
                 old_primary,
                 ...(existing.additional_definitions ?? []),
             ];
-            this.sort_additional_definitions(new_symbol.additional_definitions);
             symbol_map.set(name, new_symbol);
             if (scope === 'local') {
                 this.publish_flat_local(
@@ -4182,7 +4194,7 @@ export class SemanticAnalyzer {
                     existing
                 );
             }
-            return;
+            return new_symbol;
         }
 
         if (!existing.additional_definitions) {
@@ -4191,7 +4203,7 @@ export class SemanticAnalyzer {
         existing.additional_definitions.push(
             this.macro_symbol_to_additional_definition(new_symbol)
         );
-        this.sort_additional_definitions(existing.additional_definitions);
+        return existing;
     }
 
     private macro_symbol_to_additional_definition(symbol: MacroSymbol): {
@@ -4212,18 +4224,6 @@ export class SemanticAnalyzer {
             line: symbol.location.range.start.line,
             location: symbol.location,
         };
-    }
-
-    private sort_additional_definitions(
-        definitions: Array<{
-            index: number;
-            line: number;
-            location: { uri: string; range: Range };
-        }>
-    ): void {
-        definitions.sort((a, b) =>
-            this.compare_ranges(a.location.range, b.location.range)
-        );
     }
 
     /**
