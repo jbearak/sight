@@ -591,6 +591,12 @@ the 1b row above. What shipped, and what moved:
   cells `pending`, then a `rowCells` patch matched to the page's
   `request_id`. Later pages come whole. A separate strL thread with a
   newest-first queue was not needed for the budget and is not built.
+- **Newest page first (added 2026-12-24).** The reader's requests wait in
+  a queue in its thread (`page-queue.ts`). A drag asked for every page it
+  passed, and read in order the rows it stopped on came last. The queue
+  reads the pages of the newest view first, from the top down, and answers
+  pages older than the tallest view needs with `rowsStale`, unread. Reads
+  for a copy are never dropped or overtaken.
 - **Smaller pages, same wire shape.** Pages are still `rowData` with
   `CellValue`s, but a cell carries only what the webview cannot derive:
   a string once, a number without `raw_display` and with

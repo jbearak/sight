@@ -15,6 +15,7 @@
 
 import type { ComputeJob, ComputeResult } from './compute-jobs.js';
 import type { PageRows } from './dta-source.js';
+import type { GridRows } from './page-queue.js';
 import type { CellValue } from './types.js';
 
 /** What identifies the file the host opened, from `fs.fstatSync`. */
@@ -77,12 +78,15 @@ export type RowReaderRequest =
         rows: PageRows;
         col_start: number;
         col_end: number;
+        /** Set for a grid page, which may be dropped (page-queue.ts). */
+        grid?: GridRows;
     }
     | {
         /** Whole values of strLs a page sent as previews (for copying). */
         id: number;
         kind: 'fullText';
         cells: { row: number; col: number }[];
+        grid?: undefined;
     };
 
 /**
@@ -110,4 +114,6 @@ export type RowReaderReply =
     }
     | { id: number; ok: true; kind: 'fullText'; texts: string[] }
     | { id: number; ok: false; reason: 'changed' }
+    /** A grid page not read: newer ones took its place. */
+    | { id: number; ok: false; reason: 'dropped' }
     | { id: number; ok: false; reason: 'failed'; message: string };

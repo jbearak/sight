@@ -11,6 +11,7 @@ import {
 } from '../../../client/src/data-browser/dta-source';
 import {
     InProcessPageReader,
+    PageDroppedError,
     WorkerPageReader,
     type PageRead,
 } from '../../../client/src/data-browser/row-reader';
@@ -190,6 +191,66 @@ describe('WorkerPageReader', () => {
         } finally {
             await my_reader.dispose();
             fs.closeSync(my_fd);
+        }
+    });
+
+    it('reads the pages a drag stops on first and drops old ones', async () => {
+        const my_local = new InProcessPageReader(the_source);
+        const my_reader = make_reader();
+        try {
+            // Sent before the thread has loaded, so all of them wait.
+            const the_answers: { start: number; read: PageRead | null }[] = [];
+            const the_waits: Promise<void>[] = [];
+            for (let my_step = 0; my_step < 100; my_step++) {
+                const my_rows = { start: (my_step * 7 % 100) * 20, count: 10 };
+                the_waits.push(my_reader.read_page(my_rows, 0, 5, my_rows).then(
+                    my_read => {
+                        the_answers.push({ start: my_rows.start, read: my_read });
+                    },
+                    my_err => {
+                        expect(my_err).toBeInstanceOf(PageDroppedError);
+                        the_answers.push({ start: my_rows.start, read: null });
+                    }
+                ));
+            }
+            // A copy's rows, asked for last.
+            const my_copy = my_reader.read_page(
+                { start: 1234, count: 300 }, 0, 5
+            );
+            await Promise.all(the_waits);
+            const the_copied = (await my_copy).rows;
+
+            const the_read = the_answers.filter(my_a => my_a.read !== null);
+            // Step 99, the last one, before every step passed.
+            expect(the_read[0].start).toBe((99 * 7 % 100) * 20);
+            expect(the_answers).toHaveLength(100);
+            expect(the_read.length).toBeLessThan(50);
+            for (const my_answer of the_read) {
+                expect(my_answer.read!.rows).toEqual((await my_local.read_page(
+                    { start: my_answer.start, count: 10 }, 0, 5
+                )).rows);
+            }
+            expect(the_copied).toEqual((await my_local.read_page(
+                { start: 1234, count: 300 }, 0, 5
+            )).rows);
+        } finally {
+            await my_reader.dispose();
+        }
+    });
+
+    it('answers every waiting page when it is disposed', async () => {
+        const my_reader = make_reader();
+        const the_waits = Array.from({ length: 60 }, (_, i) => {
+            const my_rows = { start: i * 20, count: 10 };
+            return my_reader.read_page(my_rows, 0, 5, my_rows).then(
+                () => 'read',
+                my_err => (my_err as Error).name
+            );
+        });
+        expect(await my_reader.dispose()).toBe(true);
+        for (const my_answer of await Promise.all(the_waits)) {
+            expect(['read', 'AbortError', 'PageDroppedError'])
+                .toContain(my_answer);
         }
     });
 
