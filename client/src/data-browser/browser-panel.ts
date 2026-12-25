@@ -33,6 +33,7 @@ import {
 import { file_identity, type FileIdentity } from './compute-protocol.js';
 import {
     InProcessPageReader,
+    PageDroppedError,
     WorkerPageReader,
     type CellPatch,
     type PageRead,
@@ -1972,10 +1973,15 @@ export class DataBrowserPanel implements vscode.Disposable {
             my_read = await my_reader.read_page(
                 my_rows,
                 request.col_start ?? 0,
-                request.col_end ?? Number.MAX_SAFE_INTEGER
+                request.col_end ?? Number.MAX_SAFE_INTEGER,
+                { start: request.start, count: request.count }
             );
         } catch (my_err) {
-            if (this.disposed || my_generation !== this.generation) {
+            if (
+                this.disposed
+                || my_generation !== this.generation
+                || my_err instanceof PageDroppedError
+            ) {
                 this.post_rows_stale(request);
                 return;
             }
@@ -2187,9 +2193,10 @@ export class DataBrowserPanel implements vscode.Disposable {
     }
 
     /**
-     * Tell the webview a page read was discarded because the order or
-     * dataset changed while it ran, so it can ask again instead of
-     * leaving the page pending until the next order change.
+     * Tell the webview a page read was discarded (the order or dataset
+     * changed while it ran) or dropped for newer pages, so it can ask
+     * again instead of leaving the page pending until the next order
+     * change.
      */
     private post_rows_stale(
         request: WebviewMessage & { type: 'requestRows' }

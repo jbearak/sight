@@ -305,7 +305,8 @@ export interface RowCellsMessage {
 
 /**
  * The page read for `request_id` was discarded because the order or
- * dataset changed while it ran; the webview may ask for the page again.
+ * dataset changed while it ran, or dropped unread for newer pages; the
+ * webview asks again if the page is still on screen.
  */
 export interface RowsStaleMessage {
     type: 'rowsStale';

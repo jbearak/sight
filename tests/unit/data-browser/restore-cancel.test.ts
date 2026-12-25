@@ -1745,6 +1745,41 @@ describe('running sorts and filters off the host (Phase 1a)', () => {
         });
     });
 
+    it('answers a page dropped for newer ones with rowsStale', async () => {
+        const { PageDroppedError } = await import(
+            '../../../client/src/data-browser/row-reader'
+        );
+        const { panel_like, posted } = await make_restore_panel();
+        const the_grids: unknown[] = [];
+        panel_like.effective_perm = new Uint32Array([5, 4, 3, 2, 1, 0]);
+        panel_like.reader = {
+            read_page: async (
+                _rows: unknown, _start: number, _end: number, grid?: unknown
+            ) => {
+                the_grids.push(grid);
+                if (grid) throw new PageDroppedError();
+                return { rows: [[{ raw: 1 }]], rest: null };
+            },
+        };
+
+        await panel_like.handle_row_request({
+            type: 'requestRows', start: 2, count: 3, request_id: 'req_8',
+        });
+        expect(posted).toEqual([{
+            type: 'rowsStale', start: 2, request_id: 'req_8',
+        }]);
+        // It is not a failed read: nothing is reported.
+        expect(panel_like.page_error_reported).toBeFalsy();
+
+        // Rows for a copy are asked for as rows that must be read.
+        await panel_like.handle_copy_rows({
+            type: 'requestCopyRows', request_id: 'copy-0',
+            start: 0, count: 1, col_start: 0, col_end: 1,
+        });
+        expect(the_grids).toEqual([{ start: 2, count: 3 }, undefined]);
+        expect(posted[1].rows).toEqual([[{ raw: 1 }]]);
+    });
+
     it('copies in the order on screen when Copy was clicked', async () => {
         const { panel_like } = await make_restore_panel();
         const the_jobs: any[] = [];
