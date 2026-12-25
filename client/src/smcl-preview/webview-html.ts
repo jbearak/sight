@@ -368,8 +368,14 @@ const WEBVIEW_SCRIPT = `
     var ignoreScrollTimer = null;
     var scrollRafPending = false;
 
-    // Cache sorted line elements; invalidated on content change
+    // Line elements in document order. A content change replaces the
+    // whole page and restarts this script, so none of the caches below
+    // can outlive the elements they describe. Positions are never
+    // cached: resizing or a font change moves every line.
     var cachedLineElements = null;
+    var lineStarts = [];
+    var scannedCount = 0;
+    var highestLine = -1;
 
     function getLineElements() {
         if (!cachedLineElements) {
@@ -380,6 +386,54 @@ const WEBVIEW_SCRIPT = `
         return cachedLineElements;
     }
 
+    // Last line element outside a table cell that starts above limit,
+    // as an element index, or -1. Whatever comes before such an element
+    // in document order also starts above it on screen, give or take
+    // the few pixels by which fonts differ within a line, so a binary
+    // search works. Cell contents break that rule: the second column
+    // starts back at the top of the row, and a {synopthdr} that follows
+    // other rows is drawn above them.
+    function findAnchorAbove(limit) {
+        var elements = getLineElements();
+        var found = -1;
+        var low = 0;
+        var high = elements.length;
+        while (low < high) {
+            var middle = (low + high) >> 1;
+            // Step back out of a cell, usually to its row. Elements
+            // stepped over leave the range, so none is visited twice.
+            var anchor = middle;
+            while (anchor >= low && elements[anchor].closest('td, th')) {
+                anchor--;
+            }
+            if (anchor < low) {
+                low = middle + 1;
+            } else if (
+                elements[anchor].getBoundingClientRect().top < limit
+            ) {
+                found = anchor;
+                low = middle + 1;
+            } else {
+                high = anchor;
+            }
+        }
+        return found;
+    }
+
+    // Index from which getTopVisibleLine can scan without missing the
+    // closest element. The viewport of slack is far more than the
+    // font differences described above, so every element before the
+    // returned one is farther away than the anchor nearest the top.
+    function findScanStart() {
+        var elements = getLineElements();
+        var nearest = findAnchorAbove(0);
+        if (nearest < 0) return 0;
+        var nearestTop = elements[nearest].getBoundingClientRect().top;
+        return Math.max(
+            0, findAnchorAbove(nearestTop - window.innerHeight)
+        );
+    }
+
     function getTopVisibleLine() {
         var elements = getLineElements();
         if (elements.length === 0) return null;
@@ -387,7 +441,7 @@ const WEBVIEW_SCRIPT = `
         var bestElement = null;
         var bestDistance = Infinity;
 
-        for (var i = 0; i < elements.length; i++) {
+        for (var i = findScanStart(); i < elements.length; i++) {
             var rect = elements[i].getBoundingClientRect();
             var distance = Math.abs(rect.top);
             if (distance < bestDistance) {
@@ -398,8 +452,43 @@ const WEBVIEW_SCRIPT = `
         }
 
         if (!bestElement) return null;
-        var line = parseInt(bestElement.getAttribute('data-line'), 10);
+        var line = lineOf(bestElement);
         return isNaN(line) ? null : line;
+    }
+
+    function lineOf(element) {
+        return parseInt(element.getAttribute('data-line'), 10);
+    }
+
+    // Finds the element with the closest data-line <= targetLine that
+    // comes before any later line, or null. Lines can step back (a
+    // {findalias} substitution counts from 0 again), so the search runs
+    // over lineStarts: the elements whose line is higher than every
+    // line before them. That list grows only as far as it is needed.
+    function findElementForLine(targetLine) {
+        var elements = getLineElements();
+        while (
+            scannedCount < elements.length && highestLine <= targetLine
+        ) {
+            var element = elements[scannedCount++];
+            var line = lineOf(element);
+            if (line > highestLine) {
+                highestLine = line;
+                lineStarts.push(element);
+            }
+        }
+
+        var low = 0;
+        var high = lineStarts.length;
+        while (low < high) {
+            var middle = (low + high) >> 1;
+            if (lineOf(lineStarts[middle]) <= targetLine) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low > 0 ? lineStarts[low - 1] : null;
     }
 
     // Preview → editor: use requestAnimationFrame (no setTimeout)
@@ -432,25 +521,9 @@ const WEBVIEW_SCRIPT = `
     });
 
     function scrollToSourceLine(targetLine) {
-        var elements = getLineElements();
-        if (elements.length === 0) return;
+        if (getLineElements().length === 0) return;
 
-        // Find the element with the closest data-line <= targetLine
-        var bestElement = null;
-        var bestLine = -1;
-
-        for (var i = 0; i < elements.length; i++) {
-            var line = parseInt(
-                elements[i].getAttribute('data-line'), 10
-            );
-            if (isNaN(line)) continue;
-            if (line <= targetLine && line > bestLine) {
-                bestLine = line;
-                bestElement = elements[i];
-            }
-            if (line > targetLine) break;
-        }
-
+        var bestElement = findElementForLine(targetLine);
         if (!bestElement) {
             window.scrollTo(0, 0);
             suppressScroll();
