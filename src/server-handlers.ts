@@ -38,7 +38,11 @@ import { HoverProvider } from './providers/hover';
 import { DefinitionProvider } from './providers/definition';
 import { ReferencesProvider } from './providers/references';
 import { SymbolProvider } from './providers/symbols';
-import { CodeFormatter } from './providers/formatter';
+import {
+    CodeFormatter,
+    parse_for_formatting,
+    type FormatterInput,
+} from './providers/formatter';
 import { WorkspaceIndexer } from './indexer';
 import { StataLSPConfig } from './types';
 import { ContextTracker } from './context-tracker';
@@ -48,6 +52,7 @@ import { ForwardScopeResolver } from './forward-scope-resolver';
 import { DependencyGraph } from './dependency-graph';
 import { RenameHandler } from './utils/file-rename-handler';
 import { DebounceManager, DocumentDebounceManager } from './utils/debounce-manager';
+import { logger } from './utils/logger';
 import * as fs from 'fs';
 import { expand_includes, IncludeResolver } from './utils/include-expander';
 import { extract_marker_names } from './utils/marker-scanner';
@@ -74,6 +79,8 @@ export interface HandlerDependencies {
     dependency_graph: DependencyGraph | null;
     rename_handler: RenameHandler | null;
     get_document_settings: (uri: string) => Promise<StataLSPConfig>;
+    /** The text of an open document, with every edit received so far. */
+    get_open_text?: (uri: string) => string | undefined;
     connection: {
         sendDiagnostics: (params: { uri: string; diagnostics: Diagnostic[] }) => void;
         console: { log: (msg: string) => void };
@@ -562,6 +569,31 @@ export function create_workspace_symbol_handler(
 }
 
 /**
+ * The document as the client has it now, for formatting.
+ *
+ * Edits reach the document store only once they are debounced. The
+ * formatter replaces the whole document, so starting from the store's
+ * older text would undo them. Await nothing between this call and the
+ * reply: another edit could come in.
+ */
+function document_to_format(
+    deps: HandlerDependencies,
+    uri: string
+): FormatterInput | undefined {
+    const stored = deps.document_store.get(uri);
+    const text = deps.get_open_text?.(uri);
+    if (text === undefined || text === stored?.content) {
+        return stored;
+    }
+    try {
+        return parse_for_formatting(text);
+    } catch (error) {
+        logger.warn(`Could not parse ${uri} to format it: ${error}`);
+        return undefined;
+    }
+}
+
+/**
  * Creates the document formatting handler.
  *
  * @param deps - Handler dependencies
@@ -571,13 +603,12 @@ export function create_formatting_handler(
     deps: HandlerDependencies
 ): (params: DocumentFormattingParams) => Promise<TextEdit[]> {
     return async (params: DocumentFormattingParams): Promise<TextEdit[]> => {
-        const document_state = deps.document_store.get(params.textDocument.uri);
+        // Get document settings for comment formatting configuration
+        const settings = await deps.get_document_settings(params.textDocument.uri);
+        const document_state = document_to_format(deps, params.textDocument.uri);
         if (!document_state || !deps.formatter_provider) {
             return [];
         }
-
-        // Get document settings for comment formatting configuration
-        const settings = await deps.get_document_settings(params.textDocument.uri);
 
         // Use comment normalization if enabled
         if (settings.formatting.normalizeCommentStyle) {
@@ -607,13 +638,12 @@ export function create_range_formatting_handler(
     deps: HandlerDependencies
 ): (params: DocumentRangeFormattingParams) => Promise<TextEdit[]> {
     return async (params: DocumentRangeFormattingParams): Promise<TextEdit[]> => {
-        const document_state = deps.document_store.get(params.textDocument.uri);
+        // Get document settings for comment formatting configuration
+        const settings = await deps.get_document_settings(params.textDocument.uri);
+        const document_state = document_to_format(deps, params.textDocument.uri);
         if (!document_state || !deps.formatter_provider) {
             return [];
         }
-
-        // Get document settings for comment formatting configuration
-        const settings = await deps.get_document_settings(params.textDocument.uri);
 
         // Use comment normalization if enabled
         if (settings.formatting.normalizeCommentStyle) {
