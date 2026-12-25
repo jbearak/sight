@@ -45,6 +45,56 @@ export function program_body_start_line(scope: ScopeInfo): number {
     return scope.body_start_line ?? scope.range.start.line + 1;
 }
 
+interface ProgramScopesByStart {
+    /** Length of the scopes array when indexed; scopes are only appended. */
+    scope_count: number;
+    /** Program scopes, earliest start first. */
+    by_start: ScopeInfo[];
+    /**
+     * For each entry of `by_start`, the index of the next one out: the
+     * latest-starting earlier scope that can still hold a position at or
+     * after this entry's start, or -1.
+     */
+    enclosing: number[];
+}
+
+const program_scope_indexes = new WeakMap<ScopeInfo[], ProgramScopesByStart>();
+
+/**
+ * Program scopes sorted for `find_enclosing_scope`, which runs for every
+ * macro reference and so must not visit every program each time.
+ */
+function program_scopes_by_start(scopes: ScopeInfo[]): ProgramScopesByStart {
+    const known = program_scope_indexes.get(scopes);
+    if (known !== undefined && known.scope_count === scopes.length) {
+        return known;
+    }
+    // Lookups read `by_start` backwards. Reversing before the stable sort
+    // makes the first of several scopes with one start win.
+    const by_start = scopes
+        .filter((my_scope) => my_scope.type === 'program')
+        .reverse()
+        .sort((a, b) => compare_positions(a.range.start, b.range.start));
+    const enclosing: number[] = [];
+    const the_open: number[] = [];
+    for (let i = 0; i < by_start.length; i++) {
+        const start = by_start[i].range.start;
+        while (
+            the_open.length > 0 &&
+            compare_positions(
+                by_start[the_open[the_open.length - 1]].range.end, start
+            ) < 0
+        ) {
+            the_open.pop();
+        }
+        enclosing.push(the_open[the_open.length - 1] ?? -1);
+        the_open.push(i);
+    }
+    const index = { scope_count: scopes.length, by_start, enclosing };
+    program_scope_indexes.set(scopes, index);
+    return index;
+}
+
 /**
  * Innermost program scope whose (character-precise, inclusive) range
  * contains `position`, else the do-file scope (`scopes[0]`).
@@ -67,11 +117,25 @@ export function find_enclosing_scope(
         // undefined that NPEs at a distance.
         throw new Error('find_enclosing_scope: scopes must be non-empty');
     }
-    let innermost: ScopeInfo | undefined;
-    for (const my_scope of scopes) {
-        if (my_scope.type !== 'program') {
-            continue;
+    // The do-file scope alone, or a lone scope, is the answer either way
+    if (scopes.length === 1) {
+        return scopes[0];
+    }
+    const { by_start, enclosing } = program_scopes_by_start(scopes);
+    let low = 0;
+    let high = by_start.length;
+    while (low < high) {
+        const middle = (low + high) >> 1;
+        if (compare_positions(by_start[middle].range.start, position) <= 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
         }
+    }
+    // Nested program scopes start later than their enclosing scope, so
+    // the latest-starting match is the innermost.
+    for (let i = low - 1; i >= 0; i = enclosing[i]) {
+        const my_scope = by_start[i];
         if (!position_within_range(position, my_scope.range)) {
             continue;
         }
@@ -82,14 +146,7 @@ export function find_enclosing_scope(
         ) {
             continue;
         }
-        // Nested program scopes start later than their enclosing
-        // scope, so the latest-starting match is the innermost.
-        if (
-            innermost === undefined ||
-            compare_positions(my_scope.range.start, innermost.range.start) > 0
-        ) {
-            innermost = my_scope;
-        }
+        return my_scope;
     }
-    return innermost ?? scopes[0];
+    return scopes[0];
 }
