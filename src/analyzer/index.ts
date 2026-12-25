@@ -96,6 +96,14 @@ export interface SemanticDiagnostic {
     scope_isolation?: { defined_in_programs: string[] };
 }
 
+/** Program scopes looked up by the reference passes. */
+interface ProgramScopeIndex {
+    /** By `ScopeInfo.range`, the program node's own range object. */
+    by_range: Map<Range, ScopeInfo>;
+    /** Scopes that define each local, in `current_scopes` order. */
+    by_local: Map<string, ScopeInfo[]>;
+}
+
 // Result of a scoped local-macro reference lookup (issue #261). The
 // 'out_of_scope_program_local' arm means: not visible here, but defined
 // inside the named program bodies elsewhere in this file (#145).
@@ -474,6 +482,9 @@ export class SemanticAnalyzer {
     // lookups can reach the do-file scope (index 0) and the scope-
     // isolation scan without threading it through every signature.
     private current_scopes: ScopeInfo[] = [];
+    // Program scopes of `current_scopes` by body range and by local name;
+    // see `program_scope_index`.
+    private program_scopes: ProgramScopeIndex | undefined;
     // Lines whose statement ///-continues onto the next physical line,
     // from the in-flight analyze() call's token stream. Lets program
     // scopes record where a continued header actually ends (#273).
@@ -540,6 +551,7 @@ export class SemanticAnalyzer {
         };
         scopes.push(dofile_scope);
         this.current_scopes = scopes;
+        this.program_scopes = undefined;
 
         // First pass: extract comment directives
         this.extract_comment_directives(ast);
@@ -584,6 +596,7 @@ export class SemanticAnalyzer {
         this.tokens = undefined;
         this.current_diagnostics = [];
         this.current_scopes = [];
+        this.program_scopes = undefined;
 
         return {
             symbols,
@@ -2755,6 +2768,37 @@ export class SemanticAnalyzer {
     }
 
     /**
+     * Index the program scopes on first use. Only the reference passes may
+     * call this: every scope and local is registered by then, so the index
+     * cannot go stale before `analyze` drops it.
+     */
+    private program_scope_index(): ProgramScopeIndex {
+        if (this.program_scopes !== undefined) {
+            return this.program_scopes;
+        }
+        const by_range = new Map<Range, ScopeInfo>();
+        const by_local = new Map<string, ScopeInfo[]>();
+        for (const my_scope of this.current_scopes) {
+            if (my_scope.type !== 'program') {
+                continue;
+            }
+            if (!by_range.has(my_scope.range)) {
+                by_range.set(my_scope.range, my_scope);
+            }
+            for (const my_name of my_scope.localMacros.keys()) {
+                const the_scopes = by_local.get(my_name);
+                if (the_scopes) {
+                    the_scopes.push(my_scope);
+                } else {
+                    by_local.set(my_name, [my_scope]);
+                }
+            }
+        }
+        this.program_scopes = { by_range, by_local };
+        return this.program_scopes;
+    }
+
+    /**
      * Detect undefined macro and variable references.
      * @param inside_program - When true, suppresses undefined global macro
      *   diagnostics because the program may be called after globals are defined.
@@ -2794,11 +2838,9 @@ export class SemanticAnalyzer {
             // body. If the match ever fails, keeping the enclosing
             // scope reproduces the pre-split (suppressive) behavior —
             // a miss, never a false positive.
-            const program_scope = this.current_scopes.find(
-                my_scope =>
-                    my_scope.type === 'program' &&
-                    my_scope.range === node.range
-            ) ?? current_scope;
+            const program_scope =
+                this.program_scope_index().by_range.get(node.range)
+                ?? current_scope;
             this.detect_undefined_references(node.body, symbols, diagnostics, reported_ranges, program_scope);
             return;
         }
@@ -3175,11 +3217,10 @@ export class SemanticAnalyzer {
 
         if (!same_name_in_visible_scope) {
             const the_program_names = new Set<string>();
-            for (const my_scope of this.current_scopes) {
-                if (my_scope === reference_scope) {
-                    continue;
-                }
-                if (my_scope.type !== 'program' || !my_scope.program_name) {
+            const the_defining_scopes =
+                this.program_scope_index().by_local.get(name) ?? [];
+            for (const my_scope of the_defining_scopes) {
+                if (my_scope === reference_scope || !my_scope.program_name) {
                     continue;
                 }
                 // A redeclared program's other bodies share the
@@ -3197,9 +3238,7 @@ export class SemanticAnalyzer {
                 ) {
                     continue;
                 }
-                if (my_scope.localMacros.has(name)) {
-                    the_program_names.add(my_scope.program_name);
-                }
+                the_program_names.add(my_scope.program_name);
             }
             if (the_program_names.size > 0) {
                 return {
