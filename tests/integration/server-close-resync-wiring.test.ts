@@ -34,10 +34,15 @@
  *      the guard is consulted AFTER the disk read is unit-tested in
  *      tests/unit/document-store-commit-time-cross-file-effects.test.ts.);
  *   5. hidden LSP-open models remain in DocumentStore while tab removal clears
- *      their diagnostics and re-addition republishes without another didOpen.
+ *      their diagnostics and re-addition republishes without another didOpen;
+ *   6. the path resolvers share one memo of disk answers, so validating a
+ *      linked project does not list the same folders over and over, and a
+ *      file created, renamed or deleted is still seen by the next event.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import {
+    describe, it, expect, beforeEach, afterEach, spyOn,
+} from 'bun:test';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -1223,5 +1228,93 @@ describe('server document lifecycle wiring', () => {
         } finally {
             release_scope?.();
         }
+    }, TEST_TIMEOUT_MS);
+
+    it('lists a folder far less than once per call it resolves', async () => {
+        // Every stage includes the same setup file, so one validation
+        // resolves the same calls again for each file above it.
+        const stage_count = 12;
+        const the_stages = Array.from(
+            { length: stage_count }, (_, i) => `stage${i}.do`);
+        fs.writeFileSync(path.join(tmp_dir, 'setup.do'), 'global ROOT 1\n');
+        for (const my_stage of the_stages) {
+            fs.writeFileSync(path.join(tmp_dir, my_stage),
+                'include "setup.do"\ndisplay "$ROOT"\n');
+        }
+        const master_text = ['include "setup.do"',
+            ...the_stages.map((my_stage) => `do "${my_stage}"`), ''].join('\n');
+        fs.writeFileSync(path.join(tmp_dir, 'master.do'), master_text);
+        const handlers = await start_test_server(() => ({}));
+        await wait_until(() => captured_graph?.is_scan_complete() === true,
+            'the workspace scan', WAIT_TIMEOUT_MS);
+
+        const list = spyOn(fs, 'readdirSync');
+        const exists = spyOn(fs, 'existsSync');
+        try {
+            const count_in_workspace = (the_calls: unknown[][]): number =>
+                the_calls.filter(([my_path]) =>
+                    String(my_path).startsWith(tmp_dir)).length;
+            open_document(handlers, file_uri('setup.do'), 'global ROOT 1\n');
+            await wait_until(() => published_uris.includes(
+                file_uri('setup.do')), 'its diagnostics', WAIT_TIMEOUT_MS);
+            await wait_for_publish_quiescence();
+            const list_count = count_in_workspace(list.mock.calls);
+            const exists_count = count_in_workspace(exists.mock.calls);
+            // Without the memo: about 1250 listings and 1570 checks.
+            // With it, about 30 and 175: one per wait for a disk read.
+            expect(list_count).toBeGreaterThan(0);
+            expect(list_count).toBeLessThan(150);
+            expect(exists_count).toBeLessThan(500);
+        } finally {
+            list.mockRestore();
+            exists.mockRestore();
+        }
+    }, TEST_TIMEOUT_MS);
+
+    it('sees a called file created, renamed and deleted', async () => {
+        const caller_text = 'do "made_later.do"\n';
+        const caller_uri = file_uri('caller.do');
+        fs.writeFileSync(path.join(tmp_dir, 'caller.do'), caller_text);
+        const handlers = await start_test_server(() => ({}));
+        await wait_until(() => captured_graph?.is_scan_complete() === true,
+            'the workspace scan', WAIT_TIMEOUT_MS);
+        // Reopening validates the caller again, whatever the event did.
+        const is_missing_when_opened = async (): Promise<boolean> => {
+            const caller_publishes = (): PublishDiagnosticsParams[] =>
+                published_diagnostics.filter(
+                    (params) => params.uri === caller_uri);
+            handlers.did_close!({ textDocument: { uri: caller_uri } });
+            const count_when_closed = caller_publishes().length;
+            open_document(handlers, caller_uri, caller_text);
+            await wait_until(
+                () => caller_publishes().length > count_when_closed,
+                'the reopened caller to be validated', WAIT_TIMEOUT_MS);
+            await wait_for_publish_quiescence();
+            return caller_publishes().at(-1)!.diagnostics.some(
+                (my_diagnostic) =>
+                    my_diagnostic.message.includes('Cannot read file'));
+        };
+        const made_later = path.join(tmp_dir, 'made_later.do');
+        const elsewhere = path.join(tmp_dir, 'elsewhere.do');
+        const { Created, Deleted } = FileChangeType;
+        expect(await is_missing_when_opened()).toBe(true);
+
+        fs.writeFileSync(made_later, 'display 1\n');
+        notify_disk_change(handlers, file_uri('made_later.do'), Created);
+        expect(await is_missing_when_opened()).toBe(false);
+
+        fs.renameSync(made_later, elsewhere);
+        notify_disk_change(handlers, file_uri('made_later.do'), Deleted);
+        notify_disk_change(handlers, file_uri('elsewhere.do'), Created);
+        expect(await is_missing_when_opened()).toBe(true);
+
+        fs.renameSync(elsewhere, made_later);
+        notify_disk_change(handlers, file_uri('elsewhere.do'), Deleted);
+        notify_disk_change(handlers, file_uri('made_later.do'), Created);
+        expect(await is_missing_when_opened()).toBe(false);
+
+        fs.rmSync(made_later);
+        notify_disk_change(handlers, file_uri('made_later.do'), Deleted);
+        expect(await is_missing_when_opened()).toBe(true);
     }, TEST_TIMEOUT_MS);
 });

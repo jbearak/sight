@@ -24,6 +24,7 @@ import {
 } from '../types';
 import {
     is_resolvable_static_call,
+    create_turn_memo_resolve_fs,
     resolve_forward_call_rich,
 } from '../utils/file-path-utils';
 import { resolve_working_directory_directive } from '../utils/workspace-roots';
@@ -445,6 +446,11 @@ export async function build_graph_document(options: {
     const dependency_graph = new DependencyGraph();
     dependency_graph.set_workspace_roots([root]);
     scope_resolver.set_dependency_graph(dependency_graph);
+    // Calls resolve again in every round below, so look each path up on
+    // disk once per event-loop callback.
+    const resolve_fs = create_turn_memo_resolve_fs();
+    dependency_graph.set_resolve_fs(resolve_fs);
+    scope_resolver.set_resolve_fs(resolve_fs);
 
     const the_files: GraphDocument['files'] = [];
     const the_edges: GraphEdge[] = [];
@@ -480,6 +486,7 @@ export async function build_graph_document(options: {
             cd_commands: facts.cd_commands,
             working_directory: facts.working_directory,
             workspace_roots: [root],
+            fs: resolve_fs,
         }),
         ...prepare_forward_calls({
             uri: facts.uri,
@@ -488,6 +495,7 @@ export async function build_graph_document(options: {
             cd_commands: [],
             working_directory: facts.directive_working_directory,
             workspace_roots: [root],
+            fs: resolve_fs,
         }),
     ];
 
@@ -581,7 +589,7 @@ export async function build_graph_document(options: {
                     my_call.raw_path,
                     caller_dir,
                     my_call.working_directory,
-                    { workspace_roots: [root] },
+                    { workspace_roots: [root], fs: resolve_fs },
                 );
                 resolution = outcome.kind;
                 if (outcome.kind === 'exact' || outcome.kind === 'case_only') {
@@ -612,7 +620,7 @@ export async function build_graph_document(options: {
                 my_directive.path,
                 caller_dir,
                 undefined,
-                { workspace_roots: [root] },
+                { workspace_roots: [root], fs: resolve_fs },
             );
             const parent_path = outcome.kind === 'exact' || outcome.kind === 'case_only'
                 ? outcome.path

@@ -300,6 +300,70 @@ export function create_listing_cache_resolve_fs(
     };
 }
 
+/** What the filesystem said about one path: a value, or an error. */
+type RememberedAnswer<T> = { value: T } | { error: unknown };
+
+/**
+ * A `RichResolveFs` that asks `base` about a path at most once per
+ * event-loop callback, for the language server: one edit resolves the
+ * same few paths thousands of times, and each case-aware resolution
+ * lists every directory on its path on the main thread.
+ *
+ * Answers are dropped when the running callback and the promise
+ * continuations it leads to have finished (`process.nextTick` runs
+ * then), so before the next message, timer or disk read is handled. A
+ * file created, removed or renamed on disk is therefore seen by
+ * everything that runs after the server hears of it, or after any wait
+ * for I/O. `setImmediate` would be too late: the next queued message
+ * can run first, and a "file created" event would be answered with the
+ * old listing.
+ *
+ * A missing path and a failed read are remembered too. They are no less
+ * true than a hit for that short a time, and on a slow or dead network
+ * drive they are the answers that cost the most to repeat.
+ */
+export function create_turn_memo_resolve_fs(
+    base: RichResolveFs = make_default_fs(),
+): RichResolveFs {
+    const the_memos: Array<Map<string, unknown>> = [];
+    let is_clear_scheduled = false;
+    const clear = (): void => {
+        is_clear_scheduled = false;
+        for (const my_memo of the_memos) {
+            my_memo.clear();
+        }
+    };
+    const remember = <T>(read: (p: string) => T): ((p: string) => T) => {
+        const the_answers = new Map<string, RememberedAnswer<T>>();
+        the_memos.push(the_answers);
+        return p => {
+            let answer = the_answers.get(p);
+            if (answer === undefined) {
+                try {
+                    answer = { value: read(p) };
+                } catch (error) {
+                    answer = { error };
+                }
+                the_answers.set(p, answer);
+                if (!is_clear_scheduled) {
+                    is_clear_scheduled = true;
+                    process.nextTick(clear);
+                }
+            }
+            if ('error' in answer) {
+                throw answer.error;
+            }
+            return answer.value;
+        };
+    };
+    return {
+        readdirSync: remember(
+            p => base.readdirSync(p, { withFileTypes: true })),
+        existsSync: remember(p => base.existsSync(p)),
+        statSync: remember(p => base.statSync(p)),
+    };
+}
+
 /**
  * View `fs` so every path it receives is in canonical form for
  * `platform` (see `./fs-path`). `resolve_path_rich` walks in

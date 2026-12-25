@@ -246,8 +246,8 @@ export class ScopeResolver {
     private content_provider: ContentProvider;
     private workspace_roots: string[] = [];
     private dependency_graph?: import('../dependency-graph').DependencyGraph;
-    // Injected filesystem for resolve_path_rich (for tests only).
-    // When undefined, resolve_path_rich uses the real Node fs.
+    // Injected filesystem for path resolution (a caching one, or a
+    // test's). When undefined, the real Node fs is used.
     private resolve_fs?: RichResolveFs;
 
     constructor(
@@ -345,7 +345,7 @@ export class ScopeResolver {
 
     /**
      * Inject a filesystem implementation for `resolve_path_rich`.
-     * For testing only — production code leaves this undefined so
+     * The server and CLI pass one that remembers answers; without one,
      * `resolve_path_rich` uses the real Node `fs`.
      */
     set_resolve_fs(injected_fs: RichResolveFs): void {
