@@ -311,7 +311,9 @@ type RememberedAnswer<T> = { value: T } | { error: unknown };
  *
  * Answers are dropped when the running callback and the promise
  * continuations it leads to have finished (`process.nextTick` runs
- * then), so before the next message, timer or disk read is handled. A
+ * then), so before the next message, timer or disk read is handled.
+ * Those from the callback's synchronous part go before its
+ * continuations start, which costs a repeated read at most. A
  * file created, removed or renamed on disk is therefore seen by
  * everything that runs after the server hears of it, or after any wait
  * for I/O. `setImmediate` would be too late: the next queued message
