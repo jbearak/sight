@@ -435,6 +435,21 @@ export function first_token_at_or_after(tokens: readonly Token[], position: Posi
     return low;
 }
 
+/** The tokens that start and end inside `range` (inclusive). */
+export function tokens_within(tokens: readonly Token[], range: Range): Token[] {
+    const the_tokens: Token[] = [];
+    for (let i = first_token_at_or_after(tokens, range.start); i < tokens.length; i++) {
+        const my_token = tokens[i];
+        if (compare_positions(my_token.range.start, range.end) > 0) {
+            break;
+        }
+        if (compare_positions(my_token.range.end, range.end) <= 0) {
+            the_tokens.push(my_token);
+        }
+    }
+    return the_tokens;
+}
+
 function touches(a: Token, b: Token): boolean {
     return compare_positions(a.range.end, b.range.start) === 0;
 }

@@ -50,6 +50,7 @@ import {
     extract_c_local_arg_positions,
     first_token_at_or_after,
     program_drop_targets,
+    tokens_within,
 } from './c-local-arg-positions';
 import { NamePrefixIndex } from './name-prefix-index';
 import {
@@ -2548,11 +2549,7 @@ export class SemanticAnalyzer {
             return { names: [], unknown: false };
         }
 
-        const the_tokens = this.tokens.filter(
-            token =>
-                this.compare_positions(token.range.start, statement.range.start) >= 0 &&
-                this.compare_positions(token.range.end, statement.range.end) <= 0
-        );
+        const the_tokens = tokens_within(this.tokens, statement.range);
         if (the_tokens.length === 0) {
             return { names: [], unknown: false };
         }
