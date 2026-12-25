@@ -28,6 +28,7 @@ mock.module('vscode', () => ({
 }));
 
 import { make_fixture } from '../../../scripts/bench-data-browser/make-fixtures';
+import { compute_default_column_width } from '../../../client/src/data-browser/webview/grid-model';
 import {
     open_app,
     type AppHarness,
@@ -329,15 +330,65 @@ describe('data browser with column tiles: what it reads', () => {
         });
     });
 
+    it('keeps a width through a sort that comes before any is measured', async () => {
+        const held: (() => void)[] = [];
+        let is_holding_rows = false;
+        await with_app({
+            to_webview: (my_message, deliver) => {
+                if (
+                    my_message.type === 'textLengths'
+                    || (is_holding_rows && my_message.type === 'rowData')
+                ) {
+                    held.push(() => deliver(my_message));
+                } else {
+                    deliver(my_message);
+                }
+            },
+        }, async my_app => {
+            // Sized by the cells loaded, for want of measured lengths.
+            await my_app.scroll_to({ x_px: 1_000_000 });
+            await my_app.settle();
+            const { widths } = my_app.screen();
+            const { variables } = my_app.received.find(
+                my_message => my_message.type === 'metadata'
+            );
+            // Some are wider than their header, so a loss would show.
+            expect(variables.some((my_variable: any) =>
+                widths[my_variable.name]
+                    > compute_default_column_width(my_variable, [])
+            )).toBe(true);
+            is_holding_rows = true;
+            await my_app.host(sort_by(0, 'desc'));
+            await my_app.settle();
+            expect(my_app.screen().cells.flat().every(my_t => my_t === ''))
+                .toBe(true);
+            expect(my_app.screen().widths).toEqual(widths);
+            for (const release of held) release();
+            await my_app.settle();
+        });
+    });
+
     it('repaints the columns on screen only', async () => {
         await with_app({}, async my_app => {
-            const my_before = my_app.screen().damaged_cells;
+            // Away from the first columns, which a wrong offset would hit.
+            await my_app.scroll_to({ x_px: 30_000 });
+            await my_app.settle();
+            const my_before = my_app.damage.length;
             await my_app.scroll_to({ row: 500 });
             await my_app.settle();
-            const { damaged_cells, region } = my_app.screen();
+            const region = my_app.screen().region!;
+            const the_shown = new Set<string>();
+            for (let r = region.y; r < region.y + region.height; r++) {
+                for (let c = region.x; c < region.x + region.width; c++) {
+                    the_shown.add(`${c} ${r}`);
+                }
+            }
+            const the_repainted = my_app.damage.slice(my_before)
+                .map(([my_col, my_row]) => `${my_col} ${my_row}`);
+            expect(new Set(the_repainted)).toEqual(the_shown);
             // Once for the scroll, and once for each of up to two pages.
-            expect(damaged_cells - my_before)
-                .toBeLessThanOrEqual(3 * 30 * (region?.width ?? 0));
+            expect(the_repainted.length)
+                .toBeLessThanOrEqual(3 * the_shown.size);
         });
     });
 
@@ -515,7 +566,14 @@ describe('data browser with column tiles: replies late, lost or stale', () => {
             await my_app.scroll_to({ row: i * 90, x_px: i * 4000 });
         }
         const my_count = my_app.received.length;
+        // One the host has surely not answered when the panel closes.
+        void my_app.host({
+            type: 'requestRows', start: 0, count: 100, columns: [0],
+            request_id: 'unanswered',
+        });
         await my_app.close();
         expect(my_app.received).toHaveLength(my_count);
+        // Nor does the host go on posting to a closed panel.
+        expect(my_app.posted_after_close).toEqual([]);
     });
 });

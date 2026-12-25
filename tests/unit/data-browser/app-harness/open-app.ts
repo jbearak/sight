@@ -7,6 +7,7 @@
  * another test in the process has loaded the real grid.
  */
 
+import { wait_until } from '../../../wait-until';
 import type { Rectangle } from '@glideapps/glide-data-grid';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -69,6 +70,8 @@ export interface AppHarness {
     sent: any[];
     /** Every message it got. */
     received: any[];
+    /** Messages the host posted once its panel was closed. */
+    posted_after_close: any[];
     panel: any;
     scroll_to(position: { row?: number; x_px?: number }): Promise<void>;
     /** Size the grid. */
@@ -90,8 +93,9 @@ export interface AppHarness {
         rows: number;
         cells: string[][];
         widths: Record<string, number>;
-        damaged_cells: number;
     };
+    /** Cells the app has had repainted, in order. */
+    damage: readonly [col: number, row: number][];
     close(): Promise<void>;
 }
 
@@ -134,6 +138,8 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
     }) as typeof clearTimeout;
     const sent: any[] = [];
     const received: any[] = [];
+    const posted_after_close: any[] = [];
+    let is_disposed = false;
     let message_count = 0;
     let in_flight = 0;
     let is_open = true;
@@ -155,6 +161,7 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
             webview: {
                 html: '',
                 postMessage: (message: any) => {
+                    if (is_disposed) posted_after_close.push(message);
                     const my_message = structuredClone(message);
                     if (options.whole_rows && message.type === 'metadata') {
                         delete my_message.tile_columns;
@@ -212,7 +219,7 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
         scroll: { x_px: 0, row: 0 },
         size: { width_px: 1200, rows: 30 },
         region: null,
-        damaged_cells: 0,
+        damage: [],
     });
     const my_container = my_dom.create_root_element();
     const my_root = createRoot(my_container as unknown as Element);
@@ -245,9 +252,24 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
         ? cell.displayData + (cell.themeOverride ? ' [missing]' : '')
         : `<${cell.kind}>`;
 
+    /**
+     * Select, and wait until the app has rendered it: a copy before that
+     * takes the selection there was, however long the machine needs.
+     */
+    const change_selection = async (selection: any): Promise<void> => {
+        the_grid.props?.onGridSelectionChange(selection);
+        await wait_until(
+            () => the_grid.props?.gridSelection === selection,
+            'the grid to show its selection',
+            20_000
+        );
+    };
+
     const my_harness: AppHarness = {
         sent,
         received,
+        posted_after_close,
+        damage: the_grid.damage,
         panel: my_panel,
         async scroll_to({ row, x_px }) {
             the_grid.scroll = {
@@ -272,34 +294,36 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
                 element.tagName === 'BUTTON'
                     ? element.textContent.replace(/\d+$/, '')
                     : element.textContent.split(' ')[0];
-            const my_element = my_dom.elements(my_container).find(my_el =>
-                typeof react_props(my_el).onClick === 'function'
-                && label_of(my_el) === text);
-            if (!my_element) throw new Error(`nothing to click: ${text}`);
-            react_props(my_element).onClick({
+            const find = (): FakeElement | undefined =>
+                my_dom.elements(my_container).find(my_el =>
+                    typeof react_props(my_el).onClick === 'function'
+                    && label_of(my_el) === text);
+            // A popover opened by the last click may not be rendered yet.
+            await wait_until(
+                () => find() !== undefined, `${text} to click`, 20_000
+            );
+            react_props(find()!).onClick({
                 preventDefault: () => undefined,
                 stopPropagation: () => undefined,
             });
             await sleep(2);
         },
         async select(rect) {
-            the_grid.props?.onGridSelectionChange({
+            await change_selection({
                 columns: CompactSelection.empty(),
                 rows: CompactSelection.empty(),
                 current: {
                     cell: [rect.x, rect.y], range: rect, rangeStack: [],
                 },
             });
-            await sleep(2);
         },
         async select_rows(first, count) {
-            the_grid.props?.onGridSelectionChange({
+            await change_selection({
                 columns: CompactSelection.empty(),
                 rows: CompactSelection.fromSingleSelection(
                     [first, first + count]
                 ),
             });
-            await sleep(2);
         },
         async press(code) {
             my_dom.dispatch_document('keydown', {
@@ -371,16 +395,16 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
                 widths: Object.fromEntries((my_props?.columns ?? []).map(
                     my_column => [my_column.title, my_column.width]
                 )),
-                damaged_cells: the_grid.damaged_cells,
             };
         },
         async close() {
+            // At once, with whatever the host is reading still unread.
             is_open = false;
-            my_root.unmount();
-            await sleep(5);
             on_dispose();
             my_panel.dispose();
-            await sleep(5);
+            is_disposed = true;
+            my_root.unmount();
+            await sleep(50);
             globalThis.setTimeout = real_set_timeout;
             globalThis.clearTimeout = real_clear_timeout;
             delete (globalThis as any).acquireVsCodeApi;

@@ -32,7 +32,8 @@ interface GridState {
     scroll: { x_px: number; row: number };
     size: { width_px: number; rows: number };
     region: glide.Rectangle | null;
-    damaged_cells: number;
+    /** Cells the app asked to have repainted, in order. */
+    damage: [col: number, row: number][];
 }
 
 export const the_grid: GridState = {
@@ -40,7 +41,7 @@ export const the_grid: GridState = {
     scroll: { x_px: 0, row: 0 },
     size: { width_px: 1200, rows: 30 },
     region: null,
-    damaged_cells: 0,
+    damage: [],
 };
 
 /** Glide's visible region (scrolling-data-grid.js), reported if new. */
@@ -92,8 +93,8 @@ export const DataEditor = React.forwardRef(function DataEditor(
 ) {
     the_grid.props = props;
     React.useImperativeHandle(ref, () => ({
-        updateCells: (cells: unknown[]) => {
-            the_grid.damaged_cells += cells.length;
+        updateCells: (cells: { cell: [number, number] }[]) => {
+            for (const { cell } of cells) the_grid.damage.push(cell);
         },
     }));
     React.useEffect(report_region, [props.columns, props.rows]);

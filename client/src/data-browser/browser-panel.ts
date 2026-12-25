@@ -2082,7 +2082,13 @@ export class DataBrowserPanel implements vscode.Disposable {
                 }
                 return;
             }
-            if (this.disposed || my_view !== this.view_generation) return;
+            if (
+                this.disposed
+                || this.file_changed
+                || my_view !== this.view_generation
+            ) {
+                return;
+            }
             const my_reply: TextLengthsMessage = {
                 type: 'textLengths',
                 request_id: request.request_id,
@@ -2400,10 +2406,11 @@ function text_length_batches(source: {
         (source.is_strl(i) ? the_strl : the_plain).push(i);
     }
     const the_batches: number[][] = [];
-    for (let i = 0; i < the_plain.length; i += TEXT_LENGTH_COLUMNS) {
-        the_batches.push(the_plain.slice(i, i + TEXT_LENGTH_COLUMNS));
+    for (const the_columns of [the_plain, the_strl]) {
+        for (let i = 0; i < the_columns.length; i += TEXT_LENGTH_COLUMNS) {
+            the_batches.push(the_columns.slice(i, i + TEXT_LENGTH_COLUMNS));
+        }
     }
-    if (the_strl.length > 0) the_batches.push(the_strl);
     return the_batches;
 }
 

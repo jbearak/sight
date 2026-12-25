@@ -21,7 +21,6 @@ import type {
 } from '../types.js';
 import {
     collect_sampled_value_width_hints,
-    compute_default_column_width,
     compute_width_for_text_length,
     text_length_mode,
 } from './grid-model.js';
@@ -290,22 +289,25 @@ export function with_text_lengths(
 }
 
 /**
- * Default column widths from the lengths the host measured; for the
- * variables it hasn't yet, the width of the header alone.
+ * Default column widths by variable name. A variable without one is not
+ * measured yet, and none of its cells are loaded.
  */
+export type WidthHints = Partial<Record<string, number>>;
+
+/** Default column widths from the lengths the host has measured. */
 export function width_hints_from_lengths(
     metadata: MetadataMessage,
     lengths: TextLengths | null,
     show_labels: boolean,
     show_formats: boolean
-): Record<string, number> {
+): WidthHints {
     const the_lengths = lengths?.[text_length_mode(show_labels, show_formats)];
-    const the_hints: Record<string, number> = {};
+    const the_hints: WidthHints = {};
     metadata.variables.forEach((my_variable, i) => {
         const my_length = the_lengths?.[i];
-        the_hints[my_variable.name] = my_length === undefined
-            ? compute_default_column_width(my_variable, [])
-            : compute_width_for_text_length(my_variable, my_length);
+        if (my_length === undefined) return;
+        the_hints[my_variable.name] =
+            compute_width_for_text_length(my_variable, my_length);
     });
     return the_hints;
 }
@@ -317,14 +319,14 @@ export function width_hints_from_lengths(
  * no work then: it runs again for every page that arrives.
  */
 export function size_unmeasured_columns(
-    hints: Record<string, number>,
+    hints: WidthHints,
     lengths: TextLengths | null,
     metadata: MetadataMessage,
     grid: TileGrid,
     pages: TilePages,
     show_labels: boolean,
     show_formats: boolean
-): Record<string, number> {
+): WidthHints {
     const is_measured = (col: number): boolean =>
         lengths?.[0]?.[col] !== undefined;
     if (metadata.variables.every((_, i) => is_measured(i))) return hints;

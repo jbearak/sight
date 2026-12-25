@@ -26,6 +26,7 @@ import {
     build_grid_columns,
     clamp_column_width,
     collect_sampled_value_width_hints,
+    compute_default_column_width,
     type BrowserGridColumn,
     describe_browser_row_count,
     describe_restore_message,
@@ -565,8 +566,12 @@ export function App(): ReactElement {
                     continue;
                 }
 
+                // Until a column's width is known it keeps the one it has,
+                // so that a sort or filter doesn't shrink it.
                 my_next[my_name] = clamp_column_width(
                     sampled_width_hints[my_name]
+                    ?? my_previous[my_name]
+                    ?? compute_default_column_width(my_variable, [])
                 );
             }
 

@@ -145,7 +145,7 @@ export function compute_default_column_width(
 export function merge_persisted_and_default_widths(
     metadata: MetadataMessage | null,
     persisted_widths: Record<string, number>,
-    sampled_width_hints: Record<string, number>
+    sampled_width_hints: Partial<Record<string, number>>
 ): Record<string, number> {
     if (!metadata) {
         return {};
