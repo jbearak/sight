@@ -34,7 +34,6 @@ import {
   PREFIX_COMMANDS,
 } from '../utils/stata-prefix-commands';
 
-const EXPRESSION_CONTEXT_KEYWORDS = new Set(['if', 'else', 'foreach', 'forvalues', 'while', 'gen', 'generate', 'replace', 'egen', 'set', 'scalar', 'matrix', 'return']);
 // The names Stata takes for `input`.
 const INPUT_COMMAND_NAMES: ReadonlySet<string> = new Set(['inp', 'inpu', 'input']);
 // The newline before a line whose first word is `end`, which ends
@@ -71,7 +70,6 @@ function is_row_blank(code: number, across_lines: boolean): boolean {
   return across_lines &&
     (code === CHAR_LF || code === CHAR_VT || code === CHAR_FF);
 }
-const COMMENT_CONTEXT_KEYWORDS = new Set(['program', 'capture', 'quietly', 'noisily', 'by', 'bysort']);
 // A `*` after one of these is multiplication. A string never ends a
 // statement on its own line, so `"ab" * 3` is string repetition, not a
 // star comment.
@@ -1298,20 +1296,12 @@ export class StataLexer {
       return this.at_command_start && !this.in_mata_inline_statement;
     }
 
-    // After certain command keywords (case-sensitive), * is likely a comment
-    // Keywords that expect expressions where * should be multiplication (case-sensitive)
-    
-    if (prev_token_type === 'WORD') {
-      // `quietly * note` is a comment, but `gen r = quietly * 2`
-      // multiplies a variable named quietly.
-      if (ARGUMENT_FREE_PREFIXES.has(prev_token_value)) {
-        return this.at_command_start;
-      }
-      if (EXPRESSION_CONTEXT_KEYWORDS.has(prev_token_value)) {
-        return false; // Treat as multiplication
-      } else if (COMMENT_CONTEXT_KEYWORDS.has(prev_token_value)) {
-        return true; // Treat as comment
-      }
+    // `quietly * note` is a comment, but `gen r = quietly * 2`
+    // multiplies a variable named quietly. After any other word, `*` is
+    // code: `bysort *: gen n = _n` sorts by every variable.
+    if (prev_token_type === 'WORD' &&
+        ARGUMENT_FREE_PREFIXES.has(prev_token_value)) {
+      return this.at_command_start;
     }
     
     // Rule 3: After these tokens, * is likely multiplication

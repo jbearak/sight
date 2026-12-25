@@ -409,6 +409,21 @@ gen result = age * income ;
       expect(star_of('#delimit ;\ngen r = capture\n* 2;\n')).toBe('OPERATOR');
     });
 
+    test('never reads * after by, bysort, or program as a comment', () => {
+      for (const my_source of [
+        'by *: gen n = _n\n',
+        'bysort *: gen n = _n\n',
+        'bysort * (t): gen n = _n\n',
+        // Variables or options of these names.
+        'gen r = by * 2\n',
+        'gen r = program * 2\n',
+        'syntax [, by *]\n',
+        'graph bar x, by * \n',
+      ]) {
+        expect(star_of(my_source)).toBe('OPERATOR');
+      }
+    });
+
     test('reads Mata :* as element-wise multiplication', () => {
       for (const my_source of [
         'mata:\nz = x :* y\nend\n',
