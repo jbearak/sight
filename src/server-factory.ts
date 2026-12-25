@@ -19,6 +19,7 @@ import {
     WatchKind,
     type Disposable,
     type FileSystemWatcher,
+    type PublishDiagnosticsParams,
 } from 'vscode-languageserver/node';
 
 import { TextDocument } from 'vscode-languageserver-textdocument';
@@ -416,6 +417,17 @@ export async function create_server(options: ServerOptions): Promise<void> {
     const log_config_warning = (message: string): void => {
         connection.console.log(`Configuration warning: ${message}`);
     };
+
+    /**
+     * Publish diagnostics. The write fails when the client has gone; the
+     * library handles that for log messages but not here, where an
+     * unhandled rejection would crash the server.
+     */
+    function send_diagnostics(params: PublishDiagnosticsParams): void {
+        Promise.resolve(connection.sendDiagnostics(params)).catch(() => {
+            console.error('Sending diagnostics failed');
+        });
+    }
 
     function diagnostics_publish_allowed(uri: string): boolean {
         return editor_diagnostic_uris?.has(uri) ?? true;
@@ -956,7 +968,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         rename_handler: null,
         get_document_settings,
         connection: {
-            sendDiagnostics: (params) => connection.sendDiagnostics(params),
+            sendDiagnostics: send_diagnostics,
             console: { log: (msg) => connection.console.log(msg) },
         },
     };
@@ -1504,7 +1516,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 const document_state = document_store.get(snapshot_uri);
 
                 if (!document_state) {
-                    connection.sendDiagnostics({ uri: snapshot_uri, diagnostics: [] });
+                    send_diagnostics({ uri: snapshot_uri, diagnostics: [] });
                     return;
                 }
 
@@ -1532,10 +1544,10 @@ export async function create_server(options: ServerOptions): Promise<void> {
                     }
                 } else {
                     if (!settings.diagnostics.enabled) {
-                        connection.sendDiagnostics({ uri: snapshot_uri, diagnostics: [] });
+                        send_diagnostics({ uri: snapshot_uri, diagnostics: [] });
                         return;
                     }
-                    connection.sendDiagnostics({
+                    send_diagnostics({
                         uri: snapshot_uri,
                         diagnostics: document_state.diagnostics
                     });
@@ -1597,7 +1609,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
             }
 
             // Initialize providers
-            diagnostics_provider = new DiagnosticsProvider(connection, debounce_manager);
+            diagnostics_provider = new DiagnosticsProvider(
+                { sendDiagnostics: send_diagnostics }, debounce_manager
+            );
             completion_provider = new CompletionProvider(
                 command_database,
                 { snippet_support: server_capabilities.has_snippet_support },

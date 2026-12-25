@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PassThrough } from 'stream';
+import { PassThrough, Transform } from 'stream';
 import { URI } from 'vscode-uri';
 import {
     createConnection,
@@ -42,6 +42,9 @@ interface TestClient {
     diagnostics: Map<string, string>;
     publish_count: number;
     versions: Map<string, number>;
+    /** Make the server's next write fail, as when the reader has gone. */
+    break_pipe: () => void;
+    failed_writes: number;
 }
 
 let tmp_dir = '';
@@ -62,7 +65,17 @@ async function start_client(options: {
     initialization_options?: unknown;
 } = {}): Promise<TestClient> {
     const to_server = new PassThrough();
-    const to_client = new PassThrough();
+    let is_broken = false;
+    const to_client = new Transform({
+        transform(chunk, _encoding, done) {
+            if (is_broken) {
+                my_client.failed_writes++;
+                done(new Error('write EPIPE'));
+            } else {
+                done(null, chunk);
+            }
+        },
+    });
     await create_server({
         transport: 'stdio',
         quiet: true,
@@ -82,6 +95,8 @@ async function start_client(options: {
         diagnostics: new Map(),
         publish_count: 0,
         versions: new Map(),
+        break_pipe: () => { is_broken = true; },
+        failed_writes: 0,
     };
     client = my_client;
     connection.onNotification(
@@ -377,5 +392,38 @@ describe('server debug logging', () => {
             expect.stringContaining('File deletion scheduled'),
             expect.stringContaining('Atomic save detected'),
         ]);
+    }, TEST_TIMEOUT_MS);
+
+    // With no log messages, diagnostics are the first write to fail when
+    // a client vanishes, and only log messages had a failure handler.
+    it('survives a client that vanishes during an edit', async () => {
+        const my_client = await start_client({ scoped_config: () => ({}) });
+        await open_document(my_client, 'first.do');
+        const the_rejections: unknown[] = [];
+        const on_rejection = (reason: unknown): void => {
+            the_rejections.push(reason);
+        };
+        process.on('unhandledRejection', on_rejection);
+        try {
+            my_client.break_pipe();
+            await my_client.connection.sendNotification(
+                'textDocument/didChange',
+                {
+                    textDocument: { uri: file_uri('first.do'), version: 2 },
+                    contentChanges: [{ text: 'display "last edit"\n' }],
+                }
+            );
+            await wait_until(
+                () => my_client.failed_writes > 0, 'a failed write',
+                WAIT_TIMEOUT_MS
+            );
+            await new Promise(resolve => setTimeout(resolve, 50));
+            expect(the_rejections).toEqual([]);
+        } finally {
+            process.off('unhandledRejection', on_rejection);
+            // Nobody is left to answer the shutdown request.
+            my_client.connection.dispose();
+            client = undefined;
+        }
     }, TEST_TIMEOUT_MS);
 });
