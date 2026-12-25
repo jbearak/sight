@@ -17,7 +17,25 @@ export interface RowRequest {
     count: number;
     col_start?: number;
     col_end?: number;
+    /**
+     * The variables to read, by index, in place of the range: the
+     * column tiles missing on screen (`MetadataMessage.tile_columns`).
+     */
+    columns?: number[];
     request_id: string;
+}
+
+/**
+ * How long the texts of every variable are in rows `[start, start +
+ * count)` of the order shown, for the default column widths of a file
+ * whose pages hold column tiles, not whole rows. Answered with
+ * `textLengths`, unless the order changes meanwhile.
+ */
+export interface RequestTextLengthsMessage {
+    type: 'requestTextLengths';
+    request_id: string;
+    start: number;
+    count: number;
 }
 
 export interface ReadyMessage {
@@ -155,6 +173,7 @@ export interface RequestCopyRowsMessage {
 
 export type WebviewMessage =
     | RowRequest
+    | RequestTextLengthsMessage
     | CopyTextMessage
     | CopyFailedMessage
     | CopyStartedMessage
@@ -202,6 +221,12 @@ export interface MetadataMessage {
      * falls back to the default page size.
      */
     page_size?: number;
+    /**
+     * Set for a file with many variables: the webview asks for a page's
+     * cells in tiles of this many variables, only those on screen.
+     * Absent when pages hold whole rows.
+     */
+    tile_columns?: number;
     name: string;
     dataset_key: string;
     schema_hash: string;
@@ -311,6 +336,28 @@ export interface RowsStaleMessage {
     type: 'rowsStale';
     start: number;
     request_id: string;
+    /**
+     * The read failed instead, and would again. Sent only for column
+     * tiles (`RowRequest.columns`), whose requests wait for replies.
+     */
+    failed?: boolean;
+}
+
+/**
+ * Longest text of each variable, in characters, in the rows a
+ * `requestTextLengths` gave. A file's variables come in a few messages,
+ * strLs last (their first read builds the file's strL index).
+ */
+export interface TextLengthsMessage {
+    type: 'textLengths';
+    request_id: string;
+    /** Variable indices. */
+    columns: number[];
+    /**
+     * A list for each `text_length_mode` (what the grid's Labels and
+     * Formats switches show), in the order of `columns`.
+     */
+    lengths: number[][];
 }
 
 /** The answer to `requestFullText`: null when the values could not be
@@ -357,6 +404,7 @@ export type ExtensionMessage =
     | RowsStaleMessage
     | RowCellsMessage
     | FullTextMessage
+    | TextLengthsMessage
     | CopyRowsMessage
     | FileChangedMessage;
 

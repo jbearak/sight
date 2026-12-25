@@ -49,7 +49,10 @@ import type {
 import type { DataBrowserSortStateStore } from './sort-state.js';
 import type { DataBrowserFilterStateStore } from './filter-state.js';
 import { should_unlink_data_browser_path } from './opening.js';
-import { page_size_for_column_count } from './page-size.js';
+import {
+    page_size_for_column_count,
+    tile_columns_for_column_count,
+} from './page-size.js';
 import { schema_hash } from './schema-hash.js';
 import {
     begin_debug_timing,
@@ -59,6 +62,8 @@ import {
 import type {
     WebviewMessage,
     RowResponse,
+    RequestTextLengthsMessage,
+    TextLengthsMessage,
     MetadataMessage,
     VviewSidecar,
     MissingValueStyle,
@@ -909,6 +914,7 @@ export class DataBrowserPanel implements vscode.Disposable {
             type: 'metadata',
             nobs: this.dta_file.nobs,
             page_size: page_size_for_column_count(this.dta_file.nvar),
+            tile_columns: tile_columns_for_column_count(this.dta_file.nvar),
             missing_value_style: missing_value_style,
             variables: variables,
             schema_hash: schema_hash_value,
@@ -1223,6 +1229,9 @@ export class DataBrowserPanel implements vscode.Disposable {
                 break;
             case 'requestRows':
                 await this.handle_row_request(msg);
+                break;
+            case 'requestTextLengths':
+                await this.handle_request_text_lengths(msg);
                 break;
             case 'setSort':
                 // A newer sort replaces a running one, whose result would
@@ -1972,7 +1981,8 @@ export class DataBrowserPanel implements vscode.Disposable {
             my_read = await my_reader.read_page(
                 my_rows,
                 request.col_start ?? 0,
-                request.col_end ?? Number.MAX_SAFE_INTEGER
+                request.col_end ?? Number.MAX_SAFE_INTEGER,
+                request.columns
             );
         } catch (my_err) {
             if (this.disposed || my_generation !== this.generation) {
@@ -1980,6 +1990,7 @@ export class DataBrowserPanel implements vscode.Disposable {
                 return;
             }
             this.page_read_failed(my_err);
+            if (request.columns) this.post_rows_stale(request, true);
             return;
         }
         // Drop a page read under an order or file no longer shown.
@@ -2021,7 +2032,10 @@ export class DataBrowserPanel implements vscode.Disposable {
             if (this.disposed) return;
             this.page_read_failed(my_err);
             if (this.file_changed) return;
-            my_patch = unreadable_patch(pending);
+            my_patch = unreadable_patch(
+                pending,
+                j => request.columns?.[j] ?? (request.col_start ?? 0) + j
+            );
         }
         if (this.disposed) return;
         // Posted even if the order changed meanwhile: the webview applies
@@ -2035,6 +2049,54 @@ export class DataBrowserPanel implements vscode.Disposable {
             rows: my_patch.rows,
         };
         this.panel.webview.postMessage(my_msg);
+    }
+
+    /**
+     * Longest texts of every variable in a few rows of the order shown,
+     * for default column widths. Not answered if the order changes
+     * meanwhile: the webview asks again when it shows the new one.
+     */
+    private async handle_request_text_lengths(
+        request: RequestTextLengthsMessage
+    ): Promise<void> {
+        const my_reader = this.page_reader();
+        const my_source = this.dta_file;
+        if (!my_reader || !my_source || this.file_changed) return;
+        const my_view = this.view_generation;
+        const my_rows: PageRows = this.effective_perm
+            ? {
+                rows: this.effective_perm.slice(
+                    request.start, request.start + request.count
+                ),
+            }
+            : { start: request.start, count: request.count };
+        for (const the_columns of text_length_batches(my_source)) {
+            let my_lengths: number[][];
+            try {
+                my_lengths = await my_reader.read_text_lengths(
+                    my_rows, the_columns
+                );
+            } catch (my_err) {
+                if (!this.disposed && my_view === this.view_generation) {
+                    this.page_read_failed(my_err);
+                }
+                return;
+            }
+            if (
+                this.disposed
+                || this.file_changed
+                || my_view !== this.view_generation
+            ) {
+                return;
+            }
+            const my_reply: TextLengthsMessage = {
+                type: 'textLengths',
+                request_id: request.request_id,
+                columns: the_columns,
+                lengths: my_lengths,
+            };
+            this.panel.webview.postMessage(my_reply);
+        }
     }
 
     /**
@@ -2192,13 +2254,15 @@ export class DataBrowserPanel implements vscode.Disposable {
      * leaving the page pending until the next order change.
      */
     private post_rows_stale(
-        request: WebviewMessage & { type: 'requestRows' }
+        request: WebviewMessage & { type: 'requestRows' },
+        failed = false
     ): void {
         if (this.disposed) return;
         const my_msg: RowsStaleMessage = {
             type: 'rowsStale',
             start: request.start,
             request_id: request.request_id,
+            ...(failed && { failed }),
         };
         this.panel.webview.postMessage(my_msg);
     }
@@ -2322,11 +2386,42 @@ export class DataBrowserPanel implements vscode.Disposable {
     }
 }
 
+/**
+ * Most variables one text-length read covers, so that a page asked for
+ * meanwhile waits only for part of a very wide file.
+ */
+const TEXT_LENGTH_COLUMNS = 8192;
+
+/**
+ * A file's variables in the groups their texts are measured in: strLs
+ * last, since the first read of one builds the file's strL index.
+ */
+function text_length_batches(source: {
+    readonly nvar: number;
+    is_strl(col: number): boolean;
+}): number[][] {
+    const the_plain: number[] = [];
+    const the_strl: number[] = [];
+    for (let i = 0; i < source.nvar; i++) {
+        (source.is_strl(i) ? the_strl : the_plain).push(i);
+    }
+    const the_batches: number[][] = [];
+    for (const the_columns of [the_plain, the_strl]) {
+        for (let i = 0; i < the_columns.length; i += TEXT_LENGTH_COLUMNS) {
+            the_batches.push(the_columns.slice(i, i + TEXT_LENGTH_COLUMNS));
+        }
+    }
+    return the_batches;
+}
+
 /** Unreadable cells for the pending cells of `rows`. */
-function unreadable_patch(rows: RowResponse['rows']): CellPatch {
+function unreadable_patch(
+    rows: RowResponse['rows'],
+    variable_at: (position: number) => number
+): CellPatch {
     const the_columns: number[] = [];
     rows[0]?.forEach((my_cell, j) => {
-        if (my_cell.pending) the_columns.push(j);
+        if (my_cell.pending) the_columns.push(variable_at(j));
     });
     const my_cell = {
         raw: null,

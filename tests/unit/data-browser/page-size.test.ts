@@ -2,7 +2,10 @@ import { describe, expect, it } from 'bun:test';
 import {
     MAX_PAGE_CELLS,
     PAGE_SIZE,
+    MAX_WHOLE_ROW_COLUMNS,
     page_size_for_column_count,
+    TILE_COLUMNS,
+    tile_columns_for_column_count,
 } from '../../../client/src/data-browser/page-size';
 
 describe('page_size_for_column_count', () => {
@@ -28,5 +31,15 @@ describe('page_size_for_column_count', () => {
     it('treats zero or fractional column counts as one column', () => {
         expect(page_size_for_column_count(0)).toBe(PAGE_SIZE);
         expect(page_size_for_column_count(0.5)).toBe(PAGE_SIZE);
+    });
+});
+
+describe('tile_columns_for_column_count', () => {
+    it('keeps whole rows up to MAX_WHOLE_ROW_COLUMNS variables', () => {
+        expect(tile_columns_for_column_count(1)).toBeUndefined();
+        expect(tile_columns_for_column_count(MAX_WHOLE_ROW_COLUMNS))
+            .toBeUndefined();
+        expect(tile_columns_for_column_count(MAX_WHOLE_ROW_COLUMNS + 1))
+            .toBe(TILE_COLUMNS);
     });
 });

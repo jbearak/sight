@@ -16,6 +16,10 @@
  * that page goes out in two parts: every other column first, with its
  * strL cells pending, then the strLs.
  *
+ * It also measures how long the texts of every variable are in a few
+ * rows, for the default column widths of a file whose pages hold only
+ * the columns on screen.
+ *
  * Bundled as its own CommonJS entry point (dist/data-browser-reader.js).
  */
 
@@ -27,7 +31,7 @@ import {
     type RowReaderRequest,
     type RowReaderWorkerData,
 } from './compute-protocol.js';
-import { format_page } from './cell-format.js';
+import { format_page, longest_texts } from './cell-format.js';
 import { DtaSource, PENDING_CELL, type PageRows } from './dta-source.js';
 
 const my_data = workerData as RowReaderWorkerData;
@@ -64,7 +68,7 @@ function answer_page(
     source: DtaSource,
     id: number,
     rows: PageRows,
-    columns: number[]
+    columns: readonly number[]
 ): void {
     const the_strl = columns.filter(my_col => source.is_strl(my_col));
     const my_split = the_strl.length > 0
@@ -125,8 +129,24 @@ function answer(request: RowReaderRequest): void {
                 my_source,
                 my_id,
                 request.rows,
-                my_source.column_range(request.col_start, request.col_end)
+                request.columns ?? my_source.column_range(
+                    request.col_start, request.col_end
+                )
             );
+            return;
+        }
+        if (request.kind === 'textLengths') {
+            const the_lengths = longest_texts(
+                my_source,
+                my_source.read_page(request.rows, request.columns),
+                request.columns
+            );
+            post(unchanged()
+                ? {
+                    id: my_id, ok: true, kind: 'textLengths',
+                    lengths: the_lengths,
+                }
+                : { id: my_id, ok: false, reason: 'changed' });
             return;
         }
         const the_texts = my_source.read_full_text(request.cells);
