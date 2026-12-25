@@ -13,7 +13,7 @@ interface Read {
     grid?: GridRows;
 }
 
-/** Rows a page of 13 rows, as a file of 5,000 variables has. */
+/** Rows in a page of a file with 5,000 variables (13). */
 const WIDE_PAGE = page_size_for_column_count(5000);
 
 function page(start: number, count = WIDE_PAGE): Read {
@@ -66,6 +66,57 @@ describe('PageQueue', () => {
             const my_queue = new PageQueue<Read>();
             for (const my_page of the_pages) my_queue.push(my_page);
             expect(drain(my_queue)).toEqual(the_pages.map(my_p => my_p.id));
+        }
+    });
+
+    it('never shows the end of a scroll down later than in order', () => {
+        // Scroll some rows a turn, asking for pages as the webview does,
+        // while a page read takes some turns. Returns the turn the last
+        // view is whole, reading in the order `next` gives.
+        const scroll = (
+            my_rows: number,
+            my_read_turns: number,
+            push: (read: Read) => void,
+            next: () => Read | null
+        ): number => {
+            const the_asked = new Set<number>();
+            let the_view = new Set<number>();
+            let my_free_at = 0;
+            let my_shown_at = 0;
+            for (let my_turn = 0; my_turn < 1000; my_turn++) {
+                if (my_turn <= 60) {
+                    const the_pages = view_pages(my_turn * my_rows, 50);
+                    the_view = new Set(the_pages.map(my_p => my_p.id));
+                    for (const my_page of the_pages) {
+                        if (the_asked.has(my_page.id)) continue;
+                        the_asked.add(my_page.id);
+                        push(my_page);
+                    }
+                }
+                if (my_turn < my_free_at) continue;
+                const my_read = next();
+                if (!my_read) continue;
+                my_free_at = my_turn + my_read_turns;
+                if (the_view.has(my_read.id)) my_shown_at = my_free_at;
+            }
+            return my_shown_at;
+        };
+        for (const my_rows of [1, 2, 3, 5, 8, 13, 20]) {
+            for (const my_read_turns of [1, 2, 3, 4, 5, 6, 8, 10]) {
+                const the_waiting: Read[] = [];
+                const my_in_order = scroll(
+                    my_rows, my_read_turns,
+                    my_read => { the_waiting.push(my_read); },
+                    () => the_waiting.shift() ?? null
+                );
+                const my_queue = new PageQueue<Read>();
+                const my_newest_first = scroll(
+                    my_rows, my_read_turns,
+                    my_read => { my_queue.push(my_read); },
+                    () => my_queue.next()
+                );
+                expect(my_newest_first).toBeLessThanOrEqual(my_in_order);
+            }
         }
     });
 
