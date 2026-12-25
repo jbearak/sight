@@ -40,7 +40,11 @@ import {
 } from '../types';
 import { Range } from 'vscode-languageserver-textdocument';
 import { DirectiveParser } from '../directive-parser';
-import { create_empty_symbol_table, merge_symbol_tables } from '../analyzer';
+import {
+    create_empty_symbol_table,
+    merge_symbol_tables,
+    merge_symbol_tables_into,
+} from '../analyzer';
 import { analyze_source, prepare_forward_calls } from '../source-analysis';
 import { logger } from '../utils/logger';
 import { error_message } from '../utils/error-message';
@@ -230,9 +234,9 @@ export class ScopeResolver {
     // entries written by parse_file (root-file parses, which register via
     // resolve()/commit instead). Lets cache HITS upgrade an
     // 'explicit'-registered entry to effective registration when first read
-    // by an 'auto'-mode resolution. Directive-less auto-mode hits re-sync
-    // idempotently because registration is global per URI, not per
-    // file_cache entry — see upgrade_registration_on_cache_hit.
+    // by an 'auto'-mode resolution. Directive-less auto-mode hits check
+    // auto_registered_versions instead, because registration is global per
+    // URI, not per file_cache entry — see upgrade_registration_on_cache_hit.
     private file_cache: BoundedLruMap<string, FileCacheEntry>;
     private scope_cache: BoundedLruMap<string, ScopeCacheEntry>;
     // Secondary index: uri -> Set<cache_keys> for O(1) scope cache invalidation by URI
@@ -243,6 +247,16 @@ export class ScopeResolver {
     private reverse_deps: ReverseDependencyIndex;
     // Track backward directive dependencies: parent_uri → set of child_uris that depend on it via @lsp-done-by/@lsp-included-by
     private backward_directive_children: Map<string, Set<string>>;
+    // Directive-less children whose edges above already match their graph
+    // parents: child_uri → the graph version they were registered at. Every
+    // other write to a child's edges drops its entry, so a matching version
+    // means registering again would change nothing.
+    private auto_registered_versions: Map<string, number> = new Map();
+    // child_uri → position of its latest registration, counting those the
+    // map above skipped. Revalidation visits children in this order and
+    // stops at a cap, so the order decides which files are refreshed.
+    private backward_registration_order: Map<string, number> = new Map();
+    private backward_registration_count = 0;
     private content_provider: ContentProvider;
     private workspace_roots: string[] = [];
     private dependency_graph?: import('../dependency-graph').DependencyGraph;
@@ -341,6 +355,8 @@ export class ScopeResolver {
         this.workspace_roots = workspace_roots.map(
             r => canonical_fs_path(path.resolve(r)),
         );
+        // Parent paths are matched against the roots when registered.
+        this.auto_registered_versions.clear();
     }
 
     /**
@@ -365,6 +381,8 @@ export class ScopeResolver {
      */
     set_dependency_graph(graph: import('../dependency-graph').DependencyGraph): void {
         this.dependency_graph = graph;
+        // Versions of the previous graph say nothing about this one.
+        this.auto_registered_versions.clear();
     }
 
     /**
@@ -1537,12 +1555,9 @@ export class ScopeResolver {
         // Derive pre-site subset + its merged symbol table for scope resolution.
         const the_pre_site_sites = forward_result.call_sites
             .filter(my_site => my_site.call_line < call_site_line);
-        let my_pre_site_symbols = create_empty_symbol_table();
+        const my_pre_site_symbols = create_empty_symbol_table();
         for (const my_site of the_pre_site_sites) {
-            my_pre_site_symbols = merge_symbol_tables(
-                my_pre_site_symbols,
-                my_site.symbols
-            );
+            merge_symbol_tables_into(my_pre_site_symbols, my_site.symbols);
         }
 
         // A missing do/run/include target in the parent is the parent's
@@ -3625,6 +3640,10 @@ export class ScopeResolver {
         this.reverse_deps.interface_hashes.clear();
         this.reverse_deps.last_forward_calls.clear();
         this.backward_directive_children.clear();
+        // The graph restarts at version 0 alongside this reset, so an old
+        // version could otherwise match a new one.
+        this.auto_registered_versions.clear();
+        this.backward_registration_order.clear();
     }
 
     /**
@@ -3846,11 +3865,15 @@ export class ScopeResolver {
      * add edges. Explicit-mode hits never downgrade: for them hit paths
      * stay side-effect-free, as before.
      *
-     * Directive-less auto-mode hits always re-sync idempotently. The
+     * Directive-less auto-mode hits cannot trust the entry's stamp. The
      * file_cache may hold multiple entries for the same URI (different
      * inherited working directories), while backward registration is one
      * global map per URI; another cache-key variant can replace that map
      * without changing this entry's stamp or the DependencyGraph version.
+     * They consult auto_registered_versions instead, which is per URI and
+     * is dropped by every other write to the URI's edges. Without it, a
+     * setup file included by N scripts re-resolves N parent paths on each
+     * of the N hits per resolution.
      *
      * Entries whose cached content has explicit directives can still use
      * the stamp: effective registration is graph-independent for them
@@ -3903,10 +3926,29 @@ export class ScopeResolver {
             cached.registered_backward_mode === 'auto') {
             return;
         }
-        this.apply_backward_directive_registration(uri, cached.directives, {
-            backward_dependencies: 'auto',
-        }, cached.is_standalone);
+        // A standalone file registers no parents, whatever the graph says.
+        const follows_graph =
+            cached.directives.length === 0 && !cached.is_standalone;
+        const graph_version = this.dependency_graph?.get_version() ?? 0;
+        if (follows_graph &&
+            this.auto_registered_versions.get(uri) === graph_version) {
+            this.record_backward_registration(uri);
+        } else {
+            this.apply_backward_directive_registration(uri, cached.directives, {
+                backward_dependencies: 'auto',
+            }, cached.is_standalone);
+            if (follows_graph) {
+                this.auto_registered_versions.set(uri, graph_version);
+            }
+        }
         cached.registered_backward_mode = 'auto';
+    }
+
+    /** Move a child to the end of its parents' revalidation order. */
+    private record_backward_registration(child_uri: string): void {
+        this.backward_registration_order.set(
+            child_uri, ++this.backward_registration_count
+        );
     }
 
     /**
@@ -3995,6 +4037,8 @@ export class ScopeResolver {
             this.backward_directive_children.set(parent_uri, children);
         }
         children.add(child_uri);
+        this.auto_registered_versions.delete(child_uri);
+        this.record_backward_registration(child_uri);
         this.log(`[backward-deps] Registered: ${child_uri} depends on ${parent_uri}`);
     }
 
@@ -4004,6 +4048,8 @@ export class ScopeResolver {
      * @param child_uri - The URI of the child file
      */
     clear_backward_directive_dependencies(child_uri: string): void {
+        this.auto_registered_versions.delete(child_uri);
+        this.backward_registration_order.delete(child_uri);
         // Remove this child from all parent entries
         for (const [parent_uri, children] of this.backward_directive_children) {
             if (children.has(child_uri)) {
@@ -4049,7 +4095,12 @@ export class ScopeResolver {
                 const direct_children = this.backward_directive_children.get(current);
 
                 if (direct_children) {
-                    for (const my_child of direct_children) {
+                    const the_ordered_children = [...direct_children].sort(
+                        (a, b) =>
+                            (this.backward_registration_order.get(a) ?? 0) -
+                            (this.backward_registration_order.get(b) ?? 0)
+                    );
+                    for (const my_child of the_ordered_children) {
                         if (!visited.has(my_child)) {
                             visited.add(my_child);
                             result.add(my_child);
