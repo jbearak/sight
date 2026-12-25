@@ -197,6 +197,12 @@ function has_external_variable(
     return false;
 }
 
+/** Filtered diagnostics of one document version, by config hash. */
+interface FilteredDiagnostics {
+    version: number;
+    by_config: Map<string, Diagnostic[]>;
+}
+
 export class DiagnosticsProvider {
     private connection: DiagnosticsConnection;
     private debounce_manager: DocumentDebounceManager | null = null;
@@ -210,8 +216,10 @@ export class DiagnosticsProvider {
 
     private publish_gate = new DiagnosticsPublishGate();
 
-    // Cache filtered diagnostics by (uri, version, config_hash)
-    private filtered_cache: Map<string, Map<string, Diagnostic[]>> = new Map();
+    // Cache filtered diagnostics by (uri, version, config_hash), for only
+    // the newest version of each document: edits never return to an older
+    // one, so keeping it would grow memory with every edit.
+    private filtered_cache: Map<string, FilteredDiagnostics> = new Map();
     private cache_generation = 0;
 
     constructor(
@@ -393,8 +401,9 @@ export class DiagnosticsProvider {
         
         // Check cache first
         const uri_cache = this.filtered_cache.get(document.uri);
-        const inner_key = `${document.version}:${config_hash}`;
-        const cached = uri_cache?.get(inner_key);
+        const cached = uri_cache?.version === document.version
+            ? uri_cache.by_config.get(config_hash)
+            : undefined;
         if (cached) {
             return cached;
         }
@@ -880,14 +889,18 @@ export class DiagnosticsProvider {
         // document/config/dependency transition.
         if (this.cache_generation === cache_generation_at_start) {
             let cache_for_uri = this.filtered_cache.get(document.uri);
-            if (!cache_for_uri) {
-                cache_for_uri = new Map();
+            if (!cache_for_uri || cache_for_uri.version < document.version) {
+                cache_for_uri = {
+                    version: document.version,
+                    by_config: new Map(),
+                };
                 this.filtered_cache.set(document.uri, cache_for_uri);
             }
-            cache_for_uri.set(
-                `${document.version}:${config_hash}`,
-                the_diagnostics
-            );
+            // A slow run for an older version must not replace the entry
+            // of the version that overtook it.
+            if (cache_for_uri.version === document.version) {
+                cache_for_uri.by_config.set(config_hash, the_diagnostics);
+            }
         }
 
         return the_diagnostics;

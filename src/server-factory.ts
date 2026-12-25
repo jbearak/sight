@@ -1833,6 +1833,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         if (diagnostics_provider) {
             diagnostics_provider.on_document_closed(e.document.uri);
         }
+        completion_provider?.on_document_closed(e.document.uri);
         if (scope_resolver) {
             scope_resolver.remove_caller_from_reverse_deps(e.document.uri);
             // Closing discards the buffer: effective content reverts to

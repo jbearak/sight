@@ -963,6 +963,12 @@ export class CompletionProvider {
         this.symbol_cache = new SymbolIndexCache();
     }
 
+    /** Drop the symbol tables merged for a closed document. */
+    on_document_closed(uri: string): void {
+        this.merged_cache.delete(uri);
+        this.symbol_cache.invalidate_document(uri);
+    }
+
     /**
      * Set client capabilities (e.g., after initialization).
      */

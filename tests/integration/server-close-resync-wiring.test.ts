@@ -34,7 +34,8 @@
  *      the guard is consulted AFTER the disk read is unit-tested in
  *      tests/unit/document-store-commit-time-cross-file-effects.test.ts.);
  *   5. hidden LSP-open models remain in DocumentStore while tab removal clears
- *      their diagnostics and re-addition republishes without another didOpen.
+ *      their diagnostics and re-addition republishes without another didOpen;
+ *   6. closing a document drops the completion tables merged for it.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
@@ -49,6 +50,8 @@ import type {
     DidCloseTextDocumentParams,
     PublishDiagnosticsParams,
     CancellationToken,
+    CompletionList,
+    CompletionParams,
     DidChangeConfigurationParams,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
@@ -195,6 +198,7 @@ interface CapturedHandlers {
     initialized?: () => void;
     did_open?: (params: DidOpenTextDocumentParams) => void;
     did_close?: (params: DidCloseTextDocumentParams) => void;
+    completion?: (params: CompletionParams) => Promise<CompletionList>;
     did_change_configuration?: (params: DidChangeConfigurationParams) => void;
     did_change_watched_files?: (params: DidChangeWatchedFilesParams) => void;
     diagnostic_resources?: (params: unknown) => void;
@@ -253,7 +257,10 @@ function make_stub_connection(options: StubConnectionOptions): {
             }
             return noop_disposable();
         },
-        onCompletion: capture_nothing,
+        onCompletion: (handler: CapturedHandlers['completion']) => {
+            handlers.completion = handler;
+            return noop_disposable();
+        },
         onCompletionResolve: capture_nothing,
         onHover: capture_nothing,
         onDefinition: capture_nothing,
@@ -1193,6 +1200,30 @@ describe('server document lifecycle wiring', () => {
         notify_disk_change(handlers, file_uri('.gitignore'), FileChangeType.Deleted);
         await wait_for_index_run(previous_runs);
         expect_discovered_caller(true, workspace_root);
+    }, TEST_TIMEOUT_MS);
+
+    it('drops the merged completion symbols of a closed document', async () => {
+        const uri = file_uri('scratch.do');
+        const handlers = await start_test_server(() => GLOBAL_PUBLIC_CONFIG);
+        const complete_variables = async (): Promise<string[]> => {
+            const result = await handlers.completion!({
+                textDocument: { uri },
+                position: { line: 1, character: 10 },
+            });
+            return result.items.map((my_item) => my_item.label)
+                .filter((my_label) => my_label.startsWith('zz_'));
+        };
+
+        open_document(handlers, uri, 'gen zz_first = 1\nsummarize \n');
+        await wait_for_publish_quiescence();
+        expect(await complete_variables()).toEqual(['zz_first']);
+
+        // An editor restarts versions at 1 when it opens the file again,
+        // so a table kept from before the close would pass for this text.
+        handlers.did_close!({ textDocument: { uri } });
+        open_document(handlers, uri, 'gen zz_second = 1\nsummarize \n');
+        await wait_for_publish_quiescence();
+        expect(await complete_variables()).toEqual(['zz_second']);
     }, TEST_TIMEOUT_MS);
 
     it('cancels hidden analysis that is in flight during shutdown', async () => {
