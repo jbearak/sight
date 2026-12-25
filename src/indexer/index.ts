@@ -71,6 +71,25 @@ function copy_entries<V>(from: ReadonlyMap<string, V>, to: Map<string, V>): void
 }
 
 /**
+ * A `.sthlp` search of one workspace root, paused where the last lookup
+ * stopped so the next name continues instead of starting over.
+ */
+interface SthlpWalk {
+    // Folders still to list. The last one is listed next.
+    pending_dirs: Array<{ path: string; depth: number }>;
+    // Every `.sthlp` path listed so far, by file name, in walk order.
+    listed_paths: Map<string, string[]>;
+}
+
+/**
+ * The walks of one help request, by search directory. Create one per
+ * request and drop it afterwards: `.sthlp` files are not watched, so a
+ * walk kept for a later request would miss files written since. Lookups
+ * that share it must run one after another.
+ */
+export type SthlpWalks = Map<string, SthlpWalk>;
+
+/**
  * Workspace Indexer for Sight.
  */
 export class WorkspaceIndexer {
@@ -1214,14 +1233,22 @@ export class WorkspaceIndexer {
      * and retries with the redirected topic. A per-call visited set
      * guards against malformed alias chains that cycle back on
      * themselves.
+     *
+     * A caller that tries several names for one request passes the same
+     * `walks` each time, so each workspace folder is listed at most
+     * once per request.
      */
-    async resolve_sthlp_file(topic: string): Promise<string | null> {
-        return this.resolve_sthlp_file_with_visited(topic, new Set());
+    async resolve_sthlp_file(
+        topic: string,
+        walks: SthlpWalks = new Map()
+    ): Promise<string | null> {
+        return this.resolve_sthlp_file_with_visited(topic, new Set(), walks);
     }
 
     private async resolve_sthlp_file_with_visited(
         topic: string,
-        visited: Set<string>
+        visited: Set<string>,
+        walks: SthlpWalks
     ): Promise<string | null> {
         // Stata convention: multi-word topics (e.g. `regress
         // postestimation`, `frame create`) live in files named with
@@ -1233,7 +1260,8 @@ export class WorkspaceIndexer {
             the_basenames.push(topic.replace(/\s+/g, '_'));
         }
         for (const my_candidate of the_basenames) {
-            const my_resolved = await this.resolve_sthlp_basename(my_candidate);
+            const my_resolved =
+                await this.resolve_sthlp_basename(my_candidate, walks);
             if (my_resolved) return my_resolved;
         }
 
@@ -1245,13 +1273,16 @@ export class WorkspaceIndexer {
         const my_alias_target = this.get_help_alias_resolver().lookup(topic);
         if (my_alias_target && !visited.has(my_alias_target)) {
             return this.resolve_sthlp_file_with_visited(
-                my_alias_target, visited
+                my_alias_target, visited, walks
             );
         }
         return null;
     }
 
-    private async resolve_sthlp_basename(topic: string): Promise<string | null> {
+    private async resolve_sthlp_basename(
+        topic: string,
+        walks: SthlpWalks
+    ): Promise<string | null> {
         if (topic.length === 0) return null;
         if (!is_safe_include_name(topic)) return null;
         const my_basename = `${topic}.sthlp`;
@@ -1293,8 +1324,9 @@ export class WorkspaceIndexer {
                 continue;
             }
 
-            const my_recursive_match =
-                await this.find_sthlp_file_recursive(my_dir, my_basename);
+            const my_recursive_match = await this.find_sthlp_file_recursive(
+                my_dir, my_basename, walks
+            );
             if (my_recursive_match) {
                 return my_recursive_match;
             }
@@ -1425,16 +1457,40 @@ export class WorkspaceIndexer {
 
     private static readonly MAX_STHLP_SEARCH_DEPTH = 8;
 
+    /**
+     * Find `basename` below `root_dir`. The first match in walk order
+     * wins: a folder before its subfolders, and the last subfolder
+     * listed before the others.
+     */
     private async find_sthlp_file_recursive(
         root_dir: string,
-        basename: string
+        basename: string,
+        walks: SthlpWalks
     ): Promise<string | null> {
-        const the_dirs: Array<{ path: string; depth: number }> = [
-            { path: root_dir, depth: 0 },
-        ];
+        let my_walk = walks.get(root_dir);
+        if (!my_walk) {
+            my_walk = {
+                pending_dirs: [{ path: root_dir, depth: 0 }],
+                listed_paths: new Map(),
+            };
+            walks.set(root_dir, my_walk);
+        }
+        const { pending_dirs, listed_paths } = my_walk;
 
-        while (the_dirs.length > 0) {
-            const my_entry = the_dirs.pop()!;
+        // Folders listed for an earlier name come first in walk order.
+        // Stat the file, because it may have gone since then.
+        for (const my_path of listed_paths.get(basename) ?? []) {
+            try {
+                if ((await fs.promises.stat(my_path)).isFile()) {
+                    return my_path;
+                }
+            } catch {
+                // gone, or a dangling symlink
+            }
+        }
+
+        while (pending_dirs.length > 0) {
+            const my_entry = pending_dirs.pop()!;
             if (my_entry.depth >= WorkspaceIndexer.MAX_STHLP_SEARCH_DEPTH) {
                 continue;
             }
@@ -1448,31 +1504,39 @@ export class WorkspaceIndexer {
                 continue;
             }
 
+            let my_match: fs.Dirent | undefined;
             for (const my_dirent of the_entries) {
-                const my_path = path.join(my_entry.path, my_dirent.name);
                 // Recurse into real subdirectories only; symlinked
                 // dirs are not descended (avoids cycles / external
                 // crawl, #219).
                 if (my_dirent.isDirectory()) {
                     if (!WorkspaceIndexer.EXCLUDED_DIRS.has(my_dirent.name)) {
-                        the_dirs.push({
-                            path: my_path,
+                        pending_dirs.push({
+                            path: path.join(my_entry.path, my_dirent.name),
                             depth: my_entry.depth + 1,
                         });
                     }
                     continue;
                 }
-                // A symlinked `.sthlp` file IS matched (target may live
-                // anywhere): without this it is neither isFile() nor
-                // isDirectory() and was silently skipped (#219).
-                if (
-                    my_dirent.name === basename &&
-                    (await entry_is_file_async(
-                        my_dirent,
-                        my_path,
-                        fs.promises
-                    ))
-                ) {
+                if (!my_dirent.name.endsWith('.sthlp')) continue;
+                const my_path = path.join(my_entry.path, my_dirent.name);
+                const the_paths = listed_paths.get(my_dirent.name);
+                if (the_paths) {
+                    the_paths.push(my_path);
+                } else {
+                    listed_paths.set(my_dirent.name, [my_path]);
+                }
+                if (my_dirent.name === basename) my_match = my_dirent;
+            }
+
+            // A symlinked `.sthlp` file IS matched (target may live
+            // anywhere): without this it is neither isFile() nor
+            // isDirectory() and was silently skipped (#219).
+            if (my_match) {
+                const my_path = path.join(my_entry.path, my_match.name);
+                if (await entry_is_file_async(
+                    my_match, my_path, fs.promises
+                )) {
                     return my_path;
                 }
             }
