@@ -120,6 +120,9 @@ interface PendingUpdate {
  */
 const SLOW_PARSE_MS = 20;
 
+/** The longest that older requests wait for the newest one to finish first. */
+const NEWEST_FIRST_LIMIT_MS = 100;
+
 /**
  * DocumentDebounceManager implements debouncing for document validation.
  *
@@ -339,8 +342,21 @@ export class DocumentDebounceManager implements DebounceManager {
                 my_waiter();
             }
         };
-        void Promise.race(this.running_requests.get(uri) ?? [undefined])
-            .then(release_rest, release_rest);
+        if (the_waiters.length === 0) return;
+        const requests = this.running_requests.get(uri);
+        if (!requests) {
+            release_rest();
+            return;
+        }
+        // The request just released may not have come through run_request.
+        // Then the running ones can all be among the rest, and none would
+        // ever finish, so do not wait for them longer than this.
+        const timer = setTimeout(release_rest, NEWEST_FIRST_LIMIT_MS);
+        const release_now = (): void => {
+            clearTimeout(timer);
+            release_rest();
+        };
+        void Promise.race(requests).then(release_now, release_now);
     }
 
     /**

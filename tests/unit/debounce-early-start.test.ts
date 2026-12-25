@@ -222,6 +222,18 @@ describe('Updates started early by a waiting request', () => {
         ]);
     });
 
+    it('releases the rest when the newest was not a run_request', async () => {
+        await begin_burst();
+        const the_older = [1, 2].map(() => manager.run_request(
+            URI, () => manager.wait_for_debounce(URI)
+        ));
+        // Released first, but nothing records when it has finished
+        const newest = manager.wait_for_debounce(URI);
+        manager.set_debounce_ms(0);
+        schedule(4);
+        await Promise.all([newest, ...the_older]);
+    });
+
     it('ends the hold when a newer edit arrives', async () => {
         await run_first_update();
         schedule(2);
