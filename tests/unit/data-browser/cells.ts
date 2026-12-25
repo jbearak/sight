@@ -6,6 +6,7 @@ import { MISSING } from '@jbearak/dta-parser';
 import type {
     Cell,
     Column,
+    DictionaryColumn,
     Missing,
     MissingName,
 } from '../../../client/src/data-browser/dta-source';
@@ -55,6 +56,26 @@ export function column_of(cells: readonly Cell[]): Column {
     return { kind: 'number', values: my_values, missing: my_missing };
 }
 
+/** `column` as `readColumns` returns it with `strings: "dictionary"`. */
+export function dictionary_of(column: Column): Column | DictionaryColumn {
+    if (column.kind !== 'string') return column;
+    const the_code_of = new Map<string, number>();
+    const the_codes = new Uint32Array(column.values.length);
+    for (let i = 0; i < column.values.length; i++) {
+        const my_value = column.values[i];
+        // A binary strL keeps the column a plain one.
+        if (typeof my_value !== 'string') return column;
+        const my_code = the_code_of.get(my_value) ?? the_code_of.size;
+        the_code_of.set(my_value, my_code);
+        the_codes[i] = my_code;
+    }
+    return {
+        kind: 'dictionary',
+        codes: the_codes,
+        values: [...the_code_of.keys()],
+    };
+}
+
 /** A variable of a {@link fake_source}. */
 export interface FakeVariable {
     name: string;
@@ -75,18 +96,35 @@ export function fake_source(options: {
     on_read_columns?: (col_indices: readonly number[]) => void;
 }) {
     const { variables, rows } = options;
+    const column_at = (my_col: number) =>
+        column_of(rows.map(my_row => my_row[my_col]));
+
+    function read_columns(
+        col_indices: readonly number[]
+    ): Map<number, Column>;
+    function read_columns(
+        col_indices: readonly number[],
+        strings: 'dictionary'
+    ): Map<number, Column | DictionaryColumn>;
+    function read_columns(
+        col_indices: readonly number[],
+        strings?: 'dictionary'
+    ): Map<number, Column | DictionaryColumn> {
+        options.on_read_columns?.(col_indices);
+        return new Map(col_indices.map(my_col => [
+            my_col,
+            strings === 'dictionary'
+                ? dictionary_of(column_at(my_col))
+                : column_at(my_col),
+        ]));
+    }
+
     return {
         nobs: rows.length,
         nvar: variables.length,
         variables,
         value_label_tables: options.value_label_tables ?? new Map(),
-        read_columns(col_indices: readonly number[]): Map<number, Column> {
-            options.on_read_columns?.(col_indices);
-            return new Map(col_indices.map(my_col => [
-                my_col,
-                column_of(rows.map(my_row => my_row[my_col])),
-            ]));
-        },
+        read_columns,
         column_range(col_start = 0, col_end = variables.length): number[] {
             const the_columns: number[] = [];
             for (
