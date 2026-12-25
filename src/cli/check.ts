@@ -380,12 +380,9 @@ export async function build_check_context(
     // ScopeResolver's default content provider already reads from disk
     // (read_file/exists/stat via fsPath), which is exactly what the CLI needs.
     const scope_resolver = new ScopeResolver({
-        log: (message) => {
-            if (config.debug === true) {
-                console.error(message);
-            }
-        },
+        log: (message) => console.error(message),
         warn: (message) => console.error(message),
+        log_enabled: () => config.debug === true,
     }, undefined, {
         // Cache LRU capacities (#294): the CLI has its validated config in
         // hand before construction, so pass capacities directly.
