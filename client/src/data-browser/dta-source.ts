@@ -17,21 +17,22 @@
  * Nothing here imports `vscode`.
  */
 
+import * as fs from 'fs';
 import {
+    DtaReader,
     formatValue,
     isMissing,
     missingCodes,
     missingValue,
     type Cell,
-    type DtaReader,
     type Missing,
     type MissingName,
     type NumberColumn,
     type PreviewColumn,
     type StringColumn,
 } from '@jbearak/dta-parser';
-import { openDtaFile } from '@jbearak/dta-parser/node';
 import { MISSING_LABEL_KEY_BASE, missing_label_key } from './label-keys.js';
+import { MergedReads, plan_spans, type RowLayout } from './merged-reads.js';
 import { group_contiguous_runs } from './permuted-rows.js';
 
 export type { Cell, Missing, MissingName };
@@ -135,7 +136,10 @@ export class DtaSource {
     readonly variables: BrowserVariable[];
     readonly value_label_tables: Map<string, Map<number, string>>;
 
-    private constructor(private readonly reader: DtaReader) {
+    private constructor(
+        private readonly reader: DtaReader,
+        private readonly reads: MergedReads
+    ) {
         this.nobs = reader.info.nobs;
         this.nvar = reader.variables.length;
         this.variables = reader.variables.map(my_v => ({
@@ -171,9 +175,26 @@ export class DtaSource {
      * source leaves a borrowed descriptor open.
      */
     static open(file: string | number): DtaSource {
-        const my_reader = openDtaFile(file);
+        const my_owned = typeof file === 'string';
+        const my_fd = my_owned ? fs.openSync(file, 'r') : file;
+        const close_owned = (): void => {
+            if (my_owned) fs.closeSync(my_fd);
+        };
+        const my_reads = new MergedReads(my_fd);
+        let my_reader: DtaReader;
         try {
-            return new DtaSource(my_reader);
+            my_reader = new DtaReader(
+                my_reads.read,
+                fs.fstatSync(my_fd).size,
+                {},
+                close_owned
+            );
+        } catch (error) {
+            close_owned();
+            throw error;
+        }
+        try {
+            return new DtaSource(my_reader, my_reads);
         } catch (error) {
             my_reader.close();
             throw error;
@@ -243,6 +264,10 @@ export class DtaSource {
             the_runs = my_count > 0 ? [{ start: my_start, len: my_count }] : [];
         }
 
+        // The gaps a filter leaves between runs are read over.
+        const my_layout = the_runs.length > 1 ? this.row_layout() : null;
+        const the_spans = my_layout ? plan_spans(the_runs, my_layout) : [];
+
         const the_page: PageCell[][] = Array.from(
             { length: my_count },
             () => new Array<PageCell>(columns.length)
@@ -251,9 +276,15 @@ export class DtaSource {
         if (the_plain.length > 0 && my_count > 0) {
             // One call either way: a contiguous window, or a sorted or
             // filtered page gathered by readRowsAt.
-            const the_cells = the_indices
-                ? this.reader.readRowsAt(the_indices, the_plain)
-                : this.reader.readRows(the_runs[0].start, my_count, the_plain);
+            let the_cells: Cell[][];
+            this.reads.begin(the_spans);
+            try {
+                the_cells = the_indices
+                    ? this.reader.readRowsAt(the_indices, the_plain)
+                    : this.reader.readRows(the_runs[0].start, my_count, the_plain);
+            } finally {
+                this.reads.end();
+            }
             the_cells.forEach((my_cells, i) => {
                 const my_out = the_page[i];
                 the_plain_at.forEach((my_at, j) => {
@@ -263,27 +294,57 @@ export class DtaSource {
         }
 
         if (the_strl.length > 0 && my_count > 0) {
-            let my_row = 0;
-            for (const my_run of the_runs) {
-                const the_columns = this.reader.readColumns(the_strl, {
-                    start: my_run.start,
-                    count: my_run.len,
-                    maxStringBytes: STRL_PREVIEW_BYTES,
-                });
-                the_strl_at.forEach((my_at, j) => {
-                    const my_column = the_columns[j];
-                    // strL variables always read as string columns.
-                    if (my_column.kind !== 'string') return;
-                    for (let i = 0; i < my_run.len; i++) {
-                        the_page[my_row + i][my_at] =
-                            strl_cell(my_column, i, my_run.start + i);
-                    }
-                });
-                my_row += my_run.len;
+            this.reads.begin(the_spans);
+            try {
+                let my_row = 0;
+                for (const my_run of the_runs) {
+                    const the_columns = this.reader.readColumns(the_strl, {
+                        start: my_run.start,
+                        count: my_run.len,
+                        maxStringBytes: STRL_PREVIEW_BYTES,
+                    });
+                    the_strl_at.forEach((my_at, j) => {
+                        const my_column = the_columns[j];
+                        // strL variables always read as string columns.
+                        if (my_column.kind !== 'string') return;
+                        for (let i = 0; i < my_run.len; i++) {
+                            the_page[my_row + i][my_at] =
+                                strl_cell(my_column, i, my_run.start + i);
+                        }
+                    });
+                    my_row += my_run.len;
+                }
+            } finally {
+                this.reads.end();
             }
             this.read_strl = true;
         }
         return the_page;
+    }
+
+    private layout: RowLayout | null | undefined;
+
+    /**
+     * Where the rows are in the file, from the one read dta-parser makes
+     * for row 0. Null, and no reads are merged, if it cannot be told.
+     */
+    private row_layout(): RowLayout | null {
+        if (this.layout !== undefined) return this.layout;
+        // A strL would add reads of its own, and might build its index.
+        const my_col = this.variables.findIndex(my_v => my_v.type !== 'strL');
+        if (my_col < 0) return this.layout = null;
+        try {
+            const the_reads = this.reads.observe(() => {
+                this.reader.readRows(0, 1, [my_col]);
+            });
+            this.layout = the_reads.length === 1
+                ? { offset: the_reads[0].offset, width: the_reads[0].length }
+                : null;
+        } catch {
+            // The page's own reads report a file that cannot be read.
+            return null;
+        }
+        return this.layout;
     }
 
     /** Variable indices `[col_start, col_end)`, clamped to the file. */
