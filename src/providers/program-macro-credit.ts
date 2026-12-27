@@ -75,13 +75,19 @@ function loaded_program_sources(
 }
 
 interface CachedWrites {
-    document: DocumentState;
     workspace_symbols: SymbolTable | undefined;
     writes: ProgramMacroWrites;
 }
 
-/** One result per resolved scope, for its document and workspace. */
-const CACHE = new WeakMap<ResolvedScope, CachedWrites>();
+/**
+ * One result per document and resolved scope, for its workspace. The
+ * document is a weak key, not part of the result: the resolver caches
+ * up to 1,000 scopes, and each would otherwise keep a closed
+ * document's tokens and syntax tree.
+ */
+const CACHE = new WeakMap<
+    DocumentState, WeakMap<ResolvedScope, CachedWrites>
+>();
 
 /**
  * The caller macros the calls in `document` set through programs,
@@ -92,12 +98,13 @@ export function scope_program_macro_writes(
     scope: ResolvedScope,
     workspace_symbols?: SymbolTable
 ): ProgramMacroWrites {
-    const cached = CACHE.get(scope);
-    if (
-        cached
-        && cached.document === document
-        && cached.workspace_symbols === workspace_symbols
-    ) {
+    let by_scope = CACHE.get(document);
+    if (!by_scope) {
+        by_scope = new WeakMap();
+        CACHE.set(document, by_scope);
+    }
+    const cached = by_scope.get(scope);
+    if (cached && cached.workspace_symbols === workspace_symbols) {
         return cached.writes;
     }
     const writes = collect_program_macro_writes(
@@ -105,7 +112,7 @@ export function scope_program_macro_writes(
         document.tokens,
         loaded_program_sources(scope, document, workspace_symbols)
     );
-    CACHE.set(scope, { document, workspace_symbols, writes });
+    by_scope.set(scope, { workspace_symbols, writes });
     return writes;
 }
 
