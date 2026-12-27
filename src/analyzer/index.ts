@@ -51,6 +51,7 @@ import {
     extract_c_local_arg_positions,
     first_token_at_or_after,
     program_drop_targets,
+    tokens_within,
 } from './c-local-arg-positions';
 import { NamePrefixIndex } from './name-prefix-index';
 import {
@@ -94,6 +95,14 @@ export interface SemanticDiagnostic {
     // definitions exist only inside other program bodies in the same
     // file, so the provider can emit a scope-isolation message (#145).
     scope_isolation?: { defined_in_programs: string[] };
+}
+
+/** Program scopes looked up by the reference passes. */
+interface ProgramScopeIndex {
+    /** By `ScopeInfo.range`, the program node's own range object. */
+    by_range: Map<Range, ScopeInfo>;
+    /** Scopes that define each local, in `current_scopes` order. */
+    by_local: Map<string, ScopeInfo[]>;
 }
 
 // Result of a scoped local-macro reference lookup (issue #261). The
@@ -474,6 +483,9 @@ export class SemanticAnalyzer {
     // lookups can reach the do-file scope (index 0) and the scope-
     // isolation scan without threading it through every signature.
     private current_scopes: ScopeInfo[] = [];
+    // Program scopes of `current_scopes` by body range and by local name;
+    // see `program_scope_index`.
+    private program_scopes: ProgramScopeIndex | undefined;
     // Lines whose statement ///-continues onto the next physical line,
     // from the in-flight analyze() call's token stream. Lets program
     // scopes record where a continued header actually ends (#273).
@@ -540,6 +552,7 @@ export class SemanticAnalyzer {
         };
         scopes.push(dofile_scope);
         this.current_scopes = scopes;
+        this.program_scopes = undefined;
 
         // First pass: extract comment directives
         this.extract_comment_directives(ast);
@@ -584,6 +597,7 @@ export class SemanticAnalyzer {
         this.tokens = undefined;
         this.current_diagnostics = [];
         this.current_scopes = [];
+        this.program_scopes = undefined;
 
         return {
             symbols,
@@ -2582,11 +2596,7 @@ export class SemanticAnalyzer {
             return { names: [], unknown: false };
         }
 
-        const the_tokens = this.tokens.filter(
-            token =>
-                this.compare_positions(token.range.start, statement.range.start) >= 0 &&
-                this.compare_positions(token.range.end, statement.range.end) <= 0
-        );
+        const the_tokens = tokens_within(this.tokens, statement.range);
         if (the_tokens.length === 0) {
             return { names: [], unknown: false };
         }
@@ -2792,6 +2802,37 @@ export class SemanticAnalyzer {
     }
 
     /**
+     * Index the program scopes on first use. Only the reference passes may
+     * call this: every scope and local is registered by then, so the index
+     * cannot go stale before `analyze` drops it.
+     */
+    private program_scope_index(): ProgramScopeIndex {
+        if (this.program_scopes !== undefined) {
+            return this.program_scopes;
+        }
+        const by_range = new Map<Range, ScopeInfo>();
+        const by_local = new Map<string, ScopeInfo[]>();
+        for (const my_scope of this.current_scopes) {
+            if (my_scope.type !== 'program') {
+                continue;
+            }
+            if (!by_range.has(my_scope.range)) {
+                by_range.set(my_scope.range, my_scope);
+            }
+            for (const my_name of my_scope.localMacros.keys()) {
+                const the_scopes = by_local.get(my_name);
+                if (the_scopes) {
+                    the_scopes.push(my_scope);
+                } else {
+                    by_local.set(my_name, [my_scope]);
+                }
+            }
+        }
+        this.program_scopes = { by_range, by_local };
+        return this.program_scopes;
+    }
+
+    /**
      * Detect undefined macro and variable references.
      * @param inside_program - When true, suppresses undefined global macro
      *   diagnostics because the program may be called after globals are defined.
@@ -2831,11 +2872,9 @@ export class SemanticAnalyzer {
             // body. If the match ever fails, keeping the enclosing
             // scope reproduces the pre-split (suppressive) behavior —
             // a miss, never a false positive.
-            const program_scope = this.current_scopes.find(
-                my_scope =>
-                    my_scope.type === 'program' &&
-                    my_scope.range === node.range
-            ) ?? current_scope;
+            const program_scope =
+                this.program_scope_index().by_range.get(node.range)
+                ?? current_scope;
             this.detect_undefined_references(node.body, symbols, diagnostics, reported_ranges, program_scope);
             return;
         }
@@ -3212,11 +3251,10 @@ export class SemanticAnalyzer {
 
         if (!same_name_in_visible_scope) {
             const the_program_names = new Set<string>();
-            for (const my_scope of this.current_scopes) {
-                if (my_scope === reference_scope) {
-                    continue;
-                }
-                if (my_scope.type !== 'program' || !my_scope.program_name) {
+            const the_defining_scopes =
+                this.program_scope_index().by_local.get(name) ?? [];
+            for (const my_scope of the_defining_scopes) {
+                if (my_scope === reference_scope || !my_scope.program_name) {
                     continue;
                 }
                 // A redeclared program's other bodies share the
@@ -3234,9 +3272,7 @@ export class SemanticAnalyzer {
                 ) {
                     continue;
                 }
-                if (my_scope.localMacros.has(name)) {
-                    the_program_names.add(my_scope.program_name);
-                }
+                the_program_names.add(my_scope.program_name);
             }
             if (the_program_names.size > 0) {
                 return {
@@ -3446,6 +3482,10 @@ export class SemanticAnalyzer {
         scopes: ScopeInfo[]
     ): boolean {
         let saw_unknown_setter = false;
+        // Macros given another definition by this pass. Their definitions
+        // are sorted once at the end: sorting after each setter costs
+        // O(n^2) when one name is set n times.
+        const the_redefined = new Set<MacroSymbol>();
 
         // Track whether we are inside a Mata block / inline expression:
         //   'inline'      — `mata: <expr>`, ends at the statement terminator
@@ -4044,7 +4084,7 @@ export class SemanticAnalyzer {
             const owning_scope =
                 this.find_enclosing_scope(scopes, token.range.start);
 
-            this.register_mata_macro(
+            const redefined = this.register_mata_macro(
                 macro_name,
                 scope,
                 name_token.range,
@@ -4052,6 +4092,14 @@ export class SemanticAnalyzer {
                 owning_scope,
                 symbols,
                 visibility_start
+            );
+            if (redefined) {
+                the_redefined.add(redefined);
+            }
+        }
+        for (const my_symbol of the_redefined) {
+            my_symbol.additional_definitions?.sort((a, b) =>
+                this.compare_ranges(a.location.range, b.location.range)
             );
         }
         return saw_unknown_setter;
@@ -4062,7 +4110,8 @@ export class SemanticAnalyzer {
      * First-definition-wins: if this token-only definition appears earlier
      * than the current primary, promote it and move the old primary into
      * `additional_definitions`; otherwise record it as an additional
-     * definition in source order.
+     * definition. Returns the macro that gained an additional definition,
+     * if any: the caller puts those in source order.
      */
     /**
      * Maintain the compatibility flat view `symbols.localMacros` after a
@@ -4123,14 +4172,14 @@ export class SemanticAnalyzer {
         owning_scope: ScopeInfo,
         symbols: SymbolTable,
         visibility_start?: { line: number; character: number }
-    ): void {
+    ): MacroSymbol | undefined {
         // System globals (e.g. `S_DATE`) are always defined. Registering a
         // forward-only symbol for an `st_global("S_DATE", ...)` setter would
         // shadow the `is_system_global` fallback in `is_macro_defined` and
         // make an EARLIER `$S_DATE` reference report as undefined. Leave them
         // to the fallback.
         if (scope === 'global' && this.is_system_global(name)) {
-            return;
+            return undefined;
         }
 
         // Locals get scoped identity (issue #261): existence/promotion is
@@ -4160,7 +4209,7 @@ export class SemanticAnalyzer {
             if (scope === 'local') {
                 this.publish_flat_local(symbols, owning_scope, new_symbol);
             }
-            return;
+            return undefined;
         }
 
         if (this.is_mata_definition_before(definition_line, range, existing)) {
@@ -4170,7 +4219,6 @@ export class SemanticAnalyzer {
                 old_primary,
                 ...(existing.additional_definitions ?? []),
             ];
-            this.sort_additional_definitions(new_symbol.additional_definitions);
             symbol_map.set(name, new_symbol);
             if (scope === 'local') {
                 this.publish_flat_local(
@@ -4180,7 +4228,7 @@ export class SemanticAnalyzer {
                     existing
                 );
             }
-            return;
+            return new_symbol;
         }
 
         if (!existing.additional_definitions) {
@@ -4189,7 +4237,7 @@ export class SemanticAnalyzer {
         existing.additional_definitions.push(
             this.macro_symbol_to_additional_definition(new_symbol)
         );
-        this.sort_additional_definitions(existing.additional_definitions);
+        return existing;
     }
 
     private macro_symbol_to_additional_definition(symbol: MacroSymbol): {
@@ -4210,18 +4258,6 @@ export class SemanticAnalyzer {
             line: symbol.location.range.start.line,
             location: symbol.location,
         };
-    }
-
-    private sort_additional_definitions(
-        definitions: Array<{
-            index: number;
-            line: number;
-            location: { uri: string; range: Range };
-        }>
-    ): void {
-        definitions.sort((a, b) =>
-            this.compare_ranges(a.location.range, b.location.range)
-        );
     }
 
     /**
