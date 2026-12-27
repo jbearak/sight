@@ -25,7 +25,7 @@
  */
 
 import { command_database } from '../command-database';
-import type { WorkspaceIndexer } from '../indexer';
+import type { SthlpWalks, WorkspaceIndexer } from '../indexer';
 
 // Suffixes Stata's help system tries when the bare topic has no file
 // of its own (e.g. `dynamic` -> `dynamic_intro`,
@@ -56,8 +56,13 @@ export async function resolve_help_topic(
     const my_topic = (topic ?? '').trim();
     if (my_topic.length === 0) return null;
 
+    // Every fallback name below shares one walk of the workspace.
+    const the_walks: SthlpWalks = new Map();
+    const resolve_name = (name: string): Promise<string | null> =>
+        indexer.resolve_sthlp_file(name, the_walks);
+
     // 1. Direct lookup (handles maint-aliased topics too).
-    const my_direct = await indexer.resolve_sthlp_file(my_topic);
+    const my_direct = await resolve_name(my_topic);
     if (my_direct) return my_direct;
 
     // 1b. Hyphen-to-underscore variant of the direct lookup.
@@ -69,7 +74,7 @@ export async function resolve_help_topic(
     //     intended target) wins over a parent-page fallback.
     if (my_topic.includes('-')) {
         const my_dehyphened = my_topic.replace(/-/g, '_');
-        const my_dehyphened_path = await indexer.resolve_sthlp_file(
+        const my_dehyphened_path = await resolve_name(
             my_dehyphened
         );
         if (my_dehyphened_path) return my_dehyphened_path;
@@ -94,12 +99,12 @@ export async function resolve_help_topic(
         my_head_lookup?.helpFile
         && my_head_lookup.helpFile.toLowerCase() !== my_head_lower
     ) {
-        const my_redirected = await indexer.resolve_sthlp_file(
+        const my_redirected = await resolve_name(
             my_head_lookup.helpFile + my_tail
         );
         if (my_redirected) return my_redirected;
         if (my_tail.length > 0) {
-            const my_parent_only = await indexer.resolve_sthlp_file(
+            const my_parent_only = await resolve_name(
                 my_head_lookup.helpFile
             );
             if (my_parent_only) return my_parent_only;
@@ -108,7 +113,7 @@ export async function resolve_help_topic(
         // Subcommands without a dedicated `<head>_<sub>.sthlp`
         // open the parent's help page. Use the canonical name so
         // abbreviated heads (`mac dir`, `fr drop`) still resolve.
-        const my_parent_only = await indexer.resolve_sthlp_file(
+        const my_parent_only = await resolve_name(
             my_head_lookup.name
         );
         if (my_parent_only) return my_parent_only;
@@ -160,7 +165,7 @@ export async function resolve_help_topic(
     });
 
     for (const my_candidate of the_candidates) {
-        const my_resolved = await indexer.resolve_sthlp_file(
+        const my_resolved = await resolve_name(
             my_candidate.name + my_tail
         );
         if (my_resolved) return my_resolved;
@@ -171,12 +176,12 @@ export async function resolve_help_topic(
             && my_candidate.help_file.toLowerCase()
                 !== my_candidate.name.toLowerCase()
         ) {
-            const my_redirected = await indexer.resolve_sthlp_file(
+            const my_redirected = await resolve_name(
                 my_candidate.help_file + my_tail
             );
             if (my_redirected) return my_redirected;
             if (my_tail.length > 0) {
-                const my_parent_only = await indexer.resolve_sthlp_file(
+                const my_parent_only = await resolve_name(
                     my_candidate.help_file
                 );
                 if (my_parent_only) return my_parent_only;
@@ -191,7 +196,7 @@ export async function resolve_help_topic(
             ? my_topic.slice(0, -2)
             : my_topic;
         if (my_func_name.length > 0) {
-            const my_func_path = await indexer.resolve_sthlp_file(
+            const my_func_path = await resolve_name(
                 `f_${my_func_name}`
             );
             if (my_func_path) return my_func_path;
@@ -201,7 +206,7 @@ export async function resolve_help_topic(
     // 5. System-variable fallback: `_N`, `_n`, `_pi`, `_rc`, `_cons`
     //    -> `_variables.sthlp`.
     if (my_topic.startsWith('_')) {
-        const my_sysvar_path = await indexer.resolve_sthlp_file(
+        const my_sysvar_path = await resolve_name(
             '_variables'
         );
         if (my_sysvar_path) return my_sysvar_path;
@@ -211,7 +216,7 @@ export async function resolve_help_topic(
     if (my_topic.startsWith('#')) {
         const my_stripped = my_topic.substring(1);
         if (my_stripped.length > 0) {
-            const my_hash_path = await indexer.resolve_sthlp_file(
+            const my_hash_path = await resolve_name(
                 my_stripped
             );
             if (my_hash_path) return my_hash_path;
@@ -223,7 +228,7 @@ export async function resolve_help_topic(
     {
         const my_lower = my_topic.toLowerCase();
         if (my_lower !== my_topic) {
-            const my_lower_path = await indexer.resolve_sthlp_file(my_lower);
+            const my_lower_path = await resolve_name(my_lower);
             if (my_lower_path) return my_lower_path;
         }
     }
@@ -235,7 +240,7 @@ export async function resolve_help_topic(
         if (my_lower !== my_topic) the_bases.push(my_lower);
         for (const my_base of the_bases) {
             for (const my_suffix of HELP_TOPIC_SUFFIXES) {
-                const my_candidate = await indexer.resolve_sthlp_file(
+                const my_candidate = await resolve_name(
                     my_base + my_suffix
                 );
                 if (my_candidate) return my_candidate;

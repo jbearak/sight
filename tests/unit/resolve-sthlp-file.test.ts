@@ -9,7 +9,9 @@
  * that contains only the redirected file.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import {
+    describe, it, expect, beforeEach, afterEach, spyOn,
+} from 'bun:test';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -17,7 +19,7 @@ import {
     create_resolve_sthlp_file_handler,
     HandlerDependencies,
 } from '../../src/server-handlers';
-import { WorkspaceIndexer } from '../../src/indexer';
+import { WorkspaceIndexer, type SthlpWalks } from '../../src/indexer';
 import { DocumentStore } from '../../src/document-store';
 import { command_database } from '../../src/command-database';
 import type { CommandCache } from '../../src/command-database/types';
@@ -445,5 +447,158 @@ describe('resolveSthlpFile - help_file redirects', () => {
         const result = await handler({ topic: 'strpos' });
 
         expect(result.file_path).toBe(my_path);
+    });
+});
+
+describe('resolveSthlpFile - workspace walk', () => {
+    let temp_dir: string;
+    let workspace: string;
+    let stata: string;
+    let indexer: WorkspaceIndexer;
+    let handler: ReturnType<typeof create_resolve_sthlp_file_handler>;
+
+    function write_help(...the_parts: string[]): string {
+        const my_path = path.join(...the_parts);
+        fs.mkdirSync(path.dirname(my_path), { recursive: true });
+        fs.writeFileSync(my_path, '{smcl}');
+        return my_path;
+    }
+
+    /** Run `action` and count how often each workspace folder is listed. */
+    async function count_listings(
+        action: () => Promise<unknown>
+    ): Promise<Record<string, number>> {
+        const readdir_spy = spyOn(fs.promises, 'readdir');
+        try {
+            await action();
+            const the_counts: Record<string, number> = {};
+            for (const [my_dir] of readdir_spy.mock.calls) {
+                const my_name = path.relative(workspace, String(my_dir));
+                if (my_name.startsWith('..')) continue;
+                the_counts[my_name] = (the_counts[my_name] ?? 0) + 1;
+            }
+            return the_counts;
+        } finally {
+            readdir_spy.mockRestore();
+        }
+    }
+
+    beforeEach(async () => {
+        temp_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sight-walk-'));
+        workspace = path.join(temp_dir, 'ws');
+        stata = path.join(temp_dir, 'stata');
+        fs.mkdirSync(path.join(workspace, 'data', 'raw'), { recursive: true });
+        fs.mkdirSync(path.join(workspace, 'pkg'));
+        command_database.load_cache({
+            version: 18,
+            commands: {
+                regress: {
+                    name: 'regress',
+                    min_abbreviation: 3,
+                    options: [],
+                    priority: 1,
+                },
+            },
+            abbreviations: { reg: 'regress' },
+        });
+        indexer = new WorkspaceIndexer();
+        await indexer.initialize([workspace]);
+        indexer.set_help_search_paths([stata]);
+        handler = create_resolve_sthlp_file_handler(make_deps(indexer));
+    });
+
+    afterEach(() => {
+        fs.rmSync(temp_dir, { recursive: true, force: true });
+        command_database.clear();
+    });
+
+    it('lists each folder once while trying every fallback name', async () => {
+        const once_each = {
+            '': 1, data: 1, [path.join('data', 'raw')]: 1, pkg: 1,
+        };
+        expect(await count_listings(
+            () => handler({ topic: 'no_such_topic' })
+        )).toEqual(once_each);
+
+        const installed = write_help(stata, 'r', 'regress.sthlp');
+        expect(await count_listings(async () => {
+            expect((await handler({ topic: 'reg' })).file_path)
+                .toBe(installed);
+        })).toEqual(once_each);
+    });
+
+    it('stops listing folders at the match', async () => {
+        const my_path = write_help(workspace, 'only', 'mine.sthlp');
+        fs.rmSync(path.join(workspace, 'data'), { recursive: true });
+        fs.rmSync(path.join(workspace, 'pkg'), { recursive: true });
+        fs.mkdirSync(path.join(workspace, 'only', 'deeper'));
+        expect(await count_listings(async () => {
+            expect((await handler({ topic: 'mine' })).file_path)
+                .toBe(my_path);
+        })).toEqual({ '': 1, only: 1 });
+    });
+
+    it('sees help files written, moved in, or deleted since the last request', async () => {
+        const installed = write_help(stata, 'r', 'regress.sthlp');
+        expect((await handler({ topic: 'reg' })).file_path).toBe(installed);
+
+        const nested = write_help(workspace, 'data', 'raw', 'regress.sthlp');
+        expect((await handler({ topic: 'reg' })).file_path).toBe(nested);
+
+        fs.renameSync(
+            path.join(workspace, 'data'), path.join(workspace, 'moved')
+        );
+        expect((await handler({ topic: 'reg' })).file_path)
+            .toBe(path.join(workspace, 'moved', 'raw', 'regress.sthlp'));
+
+        fs.rmSync(path.join(workspace, 'moved'), { recursive: true });
+        expect((await handler({ topic: 'reg' })).file_path).toBe(installed);
+    });
+
+    it('skips a folder that fails to list and retries it next request', async () => {
+        const nested = write_help(workspace, 'data', 'raw', 'mine.sthlp');
+        const installed = write_help(stata, 'm', 'mine.sthlp');
+        const real_readdir = fs.promises.readdir;
+        const readdir_spy = spyOn(fs.promises, 'readdir').mockImplementation(
+            (async (my_dir: string, my_options: { withFileTypes: true }) => {
+                if (my_dir.endsWith('raw')) {
+                    throw Object.assign(
+                        new Error('EIO: i/o error'), { code: 'EIO' }
+                    );
+                }
+                return real_readdir(my_dir, my_options);
+            }) as unknown as typeof fs.promises.readdir
+        );
+        try {
+            expect((await handler({ topic: 'mine' })).file_path)
+                .toBe(installed);
+        } finally {
+            readdir_spy.mockRestore();
+        }
+        expect((await handler({ topic: 'mine' })).file_path).toBe(nested);
+    });
+
+    it('does not return a listed file that is gone by its turn', async () => {
+        const nested = write_help(workspace, 'data', 'raw', 'mine.sthlp');
+        const the_walks: SthlpWalks = new Map();
+        expect(await indexer.resolve_sthlp_file('other', the_walks))
+            .toBeNull();
+        expect(await indexer.resolve_sthlp_file('mine', the_walks))
+            .toBe(nested);
+        fs.rmSync(path.join(workspace, 'data'), { recursive: true });
+        expect(await indexer.resolve_sthlp_file('mine', the_walks))
+            .toBeNull();
+    });
+
+    it('keeps two requests at once apart', async () => {
+        const installed = write_help(stata, 'r', 'regress.sthlp');
+        const nested = write_help(workspace, 'data', 'raw', 'mine.sthlp');
+        const the_results = await Promise.all(
+            ['reg', 'mine', 'no_such_topic', 'mine'].map(
+                my_topic => handler({ topic: my_topic })
+            )
+        );
+        expect(the_results.map(my_result => my_result.file_path))
+            .toEqual([installed, nested, null, nested]);
     });
 });
