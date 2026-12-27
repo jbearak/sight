@@ -186,7 +186,8 @@ function create_transport_connection(transport: TransportType): Connection {
             try {
                 await write(message);
             } catch (error) {
-                // A message that can't be encoded has no code.
+                // A failed write has a code. A message that can't be
+                // encoded has none.
                 if ((error as NodeJS.ErrnoException).code !== undefined) {
                     exit_with_client();
                 }
