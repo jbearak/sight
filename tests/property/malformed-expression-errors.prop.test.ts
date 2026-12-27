@@ -39,6 +39,11 @@ describe('Malformed Expression Error Handling Property Tests', () => {
         return /^\s*(if|in)(?![a-zA-Z0-9_])/.test(expression);
     }
 
+    /** `= a if` or `= a if in 1` has a qualifier with no condition. */
+    function has_empty_if(expression: string): boolean {
+        return /(?<![a-zA-Z_])if\s*($|in(?![a-zA-Z0-9_]))/.test(expression);
+    }
+
     /**
      * Generator for expressions with unbalanced parentheses
      * Note: Excludes * and / to avoid comment syntax, uses space instead of \s to exclude newlines
@@ -110,6 +115,7 @@ describe('Malformed Expression Error Handling Property Tests', () => {
             arbitrary_unbalanced_expression(),
             (command, varname, expression) => {
                 fc.pre(!starts_with_qualifier(expression));
+                fc.pre(!has_empty_if(expression));
                 // Create command with unbalanced parentheses
                 const code = `${command} ${varname} = ${expression}`;
                 
@@ -159,6 +165,7 @@ describe('Malformed Expression Error Handling Property Tests', () => {
                 // Skip empty expressions as they should trigger missing expression error
                 fc.pre(expression.trim().length > 0);
                 fc.pre(!starts_with_qualifier(expression));
+                fc.pre(!has_empty_if(expression));
                 
                 const code = `${command} ${varname} = ${expression}`;
                 
