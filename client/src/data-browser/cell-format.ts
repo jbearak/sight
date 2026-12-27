@@ -7,6 +7,10 @@ import {
 } from './dta-source.js';
 import { labels_shipped, missing_label_key } from './label-keys.js';
 import type { CellValue } from './types.js';
+import {
+    get_cell_display_value,
+    text_length_mode,
+} from './webview/grid-model.js';
 
 /** How a binary strL of `bytes` bytes is shown. */
 export function binary_strl_display(bytes: number): string {
@@ -90,16 +94,19 @@ export function build_cell_value(
     };
 }
 
+/** What a page's cells are formatted with: a `DtaSource`, or a fake. */
+interface PageFormatSource {
+    readonly variables: readonly BrowserVariable[];
+    readonly value_label_tables: Map<string, Map<number, string>>;
+}
+
 /**
  * A page read from `source` (cells of `columns`, in that order), as the
  * grid's cell values. Labels from sets the metadata ships are left to
  * the webview.
  */
 export function format_page(
-    source: {
-        readonly variables: readonly BrowserVariable[];
-        readonly value_label_tables: Map<string, Map<number, string>>;
-    },
+    source: PageFormatSource,
     page: PageCell[][],
     columns: readonly number[]
 ): CellValue[][] {
@@ -125,4 +132,42 @@ export function format_page(
             );
         })
     );
+}
+
+/**
+ * The longest text the grid would show in each of `columns`, in
+ * characters, over a page read from `source`: one list for each
+ * {@link text_length_mode}.
+ */
+export function longest_texts(
+    source: PageFormatSource,
+    page: PageCell[][],
+    columns: readonly number[]
+): number[][] {
+    const the_lengths = [0, 1, 2, 3].map(
+        () => new Array<number>(columns.length).fill(0)
+    );
+    columns.forEach((my_col, j) => {
+        const my_variable = source.variables[my_col];
+        const my_table = source.value_label_tables.get(
+            my_variable.value_label_name
+        );
+        for (const my_row of page) {
+            const my_cell = build_cell_value(my_row[j], my_variable, my_table);
+            for (const show_labels of [false, true]) {
+                for (const show_formats of [false, true]) {
+                    const the_mode = the_lengths[
+                        text_length_mode(show_labels, show_formats)
+                    ];
+                    the_mode[j] = Math.max(
+                        the_mode[j],
+                        get_cell_display_value(
+                            my_cell, show_labels, show_formats
+                        ).length
+                    );
+                }
+            }
+        }
+    });
+    return the_lengths;
 }

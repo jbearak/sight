@@ -85,16 +85,24 @@ export function block_comment_lines(content: string, tokens?: Token[]): Set<numb
         return the_lines;
     }
 
+    // Only lines a comment touches can qualify, so walk each comment's own
+    // lines rather than testing every line against every comment.
     const doc = { content, line_offsets: compute_line_offsets(content) };
     const line_count = get_line_count(doc);
-    for (let my_line = 0; my_line < line_count; my_line++) {
-        const my_text = get_line_text(doc, my_line);
-        const my_col = my_text.search(/\S/);
-        if (my_col < 0) {
-            continue; // blank line
-        }
-        if (position_in_block_comment(my_line, my_col, the_comment_ranges)) {
-            the_lines.add(my_line);
+    let measured_line = -1; // comments may share a line: measure it once
+    let leading_col = -1;
+    for (const my_range of the_comment_ranges) {
+        const last_line = Math.min(my_range.end.line, line_count - 1);
+        for (let my_line = my_range.start.line; my_line <= last_line; my_line++) {
+            if (my_line !== measured_line) {
+                measured_line = my_line;
+                leading_col = get_line_text(doc, my_line).search(/\S/);
+            }
+            // -1 is a blank line
+            if (leading_col >= 0 &&
+                position_in_block_comment(my_line, leading_col, [my_range])) {
+                the_lines.add(my_line);
+            }
         }
     }
     return the_lines;

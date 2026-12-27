@@ -1,4 +1,6 @@
 interface VisibleCellDamageArgs {
+    /** The first column to repaint; the first of all by default. */
+    first_column?: number;
     column_count: number;
     first_row: number;
     row_count: number;
@@ -6,6 +8,7 @@ interface VisibleCellDamageArgs {
 }
 
 export function visible_cell_damage({
+    first_column = 0,
     column_count,
     first_row,
     row_count,
@@ -19,8 +22,8 @@ export function visible_cell_damage({
     const my_end = Math.min(my_start + row_count, total_rows);
     const the_damage: { cell: [number, number] }[] = [];
     for (let row = my_start; row < my_end; row++) {
-        for (let col = 0; col < column_count; col++) {
-            the_damage.push({ cell: [col, row] });
+        for (let i = 0; i < column_count; i++) {
+            the_damage.push({ cell: [first_column + i, row] });
         }
     }
     return the_damage;

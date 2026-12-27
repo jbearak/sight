@@ -462,7 +462,7 @@ caseMismatch = "auto"
 | `workspace.exclude`                     | string array         | `[]`            | Workspace-relative globs to skip during `sight check` and indexing      |
 | `workspace.respectGitignore`             | boolean              | `true`          | Respect `.gitignore` during workspace discovery and indexing           |
 | `lineCommentStyle`                      | `"//"` \| `"*"`      | `"//"`         | Line comment style used when formatting resolves `"line"`               |
-| `debug`                                 | boolean              | `false`         | Enable debug logging                                                    |
+| `debug`                                 | boolean              | `false`         | Send cross-file cache, dependency, and file-watch detail to the server log. Takes effect without a restart. Warnings and errors are logged either way. |
 | `diagnostics.enabled`                   | boolean              | `true`          | Enable diagnostics                                                      |
 | `diagnostics.indentation`               | boolean              | `false`         | Enable indentation diagnostics                                          |
 | `diagnostics.severity.*`                | severity             | varies          | Severity for diagnostic families                                        |

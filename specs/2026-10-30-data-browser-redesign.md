@@ -591,6 +591,12 @@ the 1b row above. What shipped, and what moved:
   cells `pending`, then a `rowCells` patch matched to the page's
   `request_id`. Later pages come whole. A separate strL thread with a
   newest-first queue was not needed for the budget and is not built.
+- **Newest page first (added 2026-12-24).** The reader's requests wait in
+  a queue in its thread (`page-queue.ts`). A drag asked for every page it
+  passed, and read in order the rows it stopped on came last. The queue
+  reads the pages of the newest view first, from the top down, and answers
+  pages older than the tallest view needs with `rowsStale`, unread. Reads
+  for a copy are never dropped or overtaken.
 - **Smaller pages, same wire shape.** Pages are still `rowData` with
   `CellValue`s, but a cell carries only what the webview cannot derive:
   a string once, a number without `raw_display` and with
@@ -620,6 +626,16 @@ the 1b row above. What shipped, and what moved:
   place stops the panel serving the file, with a banner and a message. A
   file replaced at its path keeps showing the opened snapshot; the path
   watcher and Reload prompt are not built.
+- **Column tiles (added 2026-12-25).** With more than 200 variables
+  (`MAX_WHOLE_ROW_COLUMNS`), the webview asks for a page's cells in tiles
+  of 32 variables, only those on screen and 8 columns beside them
+  (`webview/column-tiles.ts`). Pages keep their row size, and narrower
+  files keep whole rows. One request lists all the tiles a page lacks,
+  since the reader reads whole records whatever columns are asked for.
+  Default column widths came from the first 24 rows loaded; now the
+  reader measures those rows for every variable (`requestTextLengths`)
+  and sends lengths, not cells. A row never mixes two orders: a tile from
+  a newer view drops the older ones.
 - **No host page cache.** The 10-page host cache is gone: reads are off
   the host and take milliseconds, and the webview caches pages.
 - `reader-bench.ts` is removed: it compared 0.6 with the unpublished 1.0,
@@ -652,6 +668,28 @@ the cost of copying it out of the thread, paid off the host. The string
 filter is 841 ms (1a: 901 ms), not the 2× slowdown the budget section
 feared, thanks to 1.0's faster string decoding since the spike.
 
+## Phase 3 so far: sorting
+
+`sort.ts` replaced the comparator sort. The order is the one it gave,
+missing codes still tying among themselves.
+
+- **Codes, then a radix sort.** Each key becomes unsigned 32-bit codes (two
+  arrays where a number needs more) with its direction applied and missing
+  rows last. A stable radix sort, 11 bits a pass, runs from the last key to
+  the first. It is written for Sight, not a port of Raven's `radix.ts`.
+- **Strings and labels are ranked.** A sort reads strings with
+  `strings: "dictionary"` (D1) and collates each distinct value once. Strings
+  the collator calls equal share a rank, so they still tie.
+- **Mostly distinct strings are still compared.** dta-parser gives no
+  dictionary for them, and ranking every value would cost as much as the
+  sort. They are compared only among rows the keys before them leave tied,
+  as is a later key with too many distinct values for ranking to pay. An
+  identifier column therefore takes as long to sort as before.
+- **Still to do.** Sorts stay in step workers and are cancelled with
+  `terminate()`. The cooperative scan worker, the sort-key and mask caches and
+  the filter's per-distinct memo are not built. A filter in the same job as a
+  sort gets the dictionary back as plain strings.
+
 ## Revision history
 
 - Revision 1 (2026-10-30): first draft.
@@ -661,3 +699,4 @@ feared, thanks to 1.0's faster string decoding since the spike.
 - Revision 5 (2026-10-30): fourth review round (above).
 - Revision 6 (2026-10-30): fifth review round and confirmation passes (above); agreed by both reviewers.
 - 2026-10-31: "Phase 1a as built" and "Phase 1b as built" record what shipped.
+- 2026-12-24: "Phase 3 so far" records the rank and radix sort.
