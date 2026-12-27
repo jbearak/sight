@@ -52,7 +52,8 @@ function width_for(my_variable: VariableDescription, length: number): number {
 
 /**
  * `collect_sampled_value_width_hints` as it was when it walked every
- * loaded row, unchanged, as the reference for which cells are sampled.
+ * loaded row, as the reference for which cells are sampled. Only what
+ * it leaves out is new: columns with no sample, or one still `pending`.
  */
 function hints_from_every_row(
     metadata: MetadataMessage | null,
@@ -64,7 +65,8 @@ function hints_from_every_row(
         return {};
     }
 
-    const my_samples_by_name = new Map<string, string[]>();
+    const is_read = (text: string | null): text is string => text !== null;
+    const my_samples_by_name = new Map<string, (string | null)[]>();
     for (const my_variable of metadata.variables) {
         my_samples_by_name.set(my_variable.name, []);
     }
@@ -99,14 +101,14 @@ function hints_from_every_row(
                     continue;
                 }
 
-                my_samples.push(
+                my_samples.push(my_cell.pending ? null : (
                     get_cell_display_value(
                         my_cell,
                         show_labels,
                         show_formats,
                         my_variable.value_labels
                     )
-                );
+                ));
             }
         }
     }
@@ -116,6 +118,7 @@ function hints_from_every_row(
         const my_samples = my_samples_by_name.get(
             my_variable.name
         ) ?? [];
+        if (my_samples.length === 0 || !my_samples.every(is_read)) continue;
         my_width_hints[my_variable.name] =
             compute_default_column_width(
                 my_variable,
@@ -129,7 +132,7 @@ function hints_from_every_row(
 describe('data-browser sampled width hints', () => {
     const NAME = variable('name');
 
-    function hint(pages: Pages): number {
+    function hint(pages: Pages): number | undefined {
         return collect_sampled_value_width_hints(
             metadata_for([NAME]), pages, true, true
         ).name;
@@ -145,8 +148,18 @@ describe('data-browser sampled width hints', () => {
         )).toEqual({});
     });
 
-    it('uses the header width while no page is loaded', () => {
-        expect(hint(new Map())).toBe(compute_default_column_width(NAME, []));
+    it('gives none while no cell is loaded', () => {
+        expect(hint(new Map())).toBeUndefined();
+        expect(hint(new Map([[0, []]]))).toBeUndefined();
+    });
+
+    it('gives none while a sampled strL is still being read', () => {
+        const my_unread: CellValue[] = [{ raw: null, pending: true }];
+        const the_read = column(new Array(24).fill(30));
+        expect(hint(new Map([[0, [my_unread, ...the_read]]])))
+            .toBeUndefined();
+        expect(hint(new Map([[0, [...the_read, my_unread]]])))
+            .toBe(width_for(NAME, 30));
     });
 
     it('samples the 24th row but not the 25th', () => {
