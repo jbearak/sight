@@ -310,6 +310,36 @@ describe('CompletionProvider Cache', () => {
         });
     });
 
+    describe('prefix cache across documents', () => {
+        it('offers each document its own programs', async () => {
+            // Same version, line and prefix; only the file differs.
+            const labels_in = async (name: string): Promise<string[]> => {
+                const uri = `file:///${name}.do`;
+                const program = `my_${name}`;
+                const completions = await provider.get_completions(
+                    {
+                        ...mock_document,
+                        uri,
+                        content: 'my_',
+                        symbols: {
+                            ...mock_document.symbols,
+                            programs: new Map([[
+                                program, { name: program, sourceUri: uri },
+                            ]]),
+                        },
+                    } as unknown as DocumentState,
+                    Position.create(0, 3)
+                );
+                return completions.map(my_item => my_item.label)
+                    .filter(my_label => my_label.startsWith('my_'));
+            };
+
+            expect(await labels_in('first')).toEqual(['my_first']);
+            expect(await labels_in('second')).toEqual(['my_second']);
+            expect(await labels_in('first')).toEqual(['my_first']);
+        });
+    });
+
     describe('prefix cache top-N trimming', () => {
         it('should trim cached results when storing in the prefix cache', () => {
             const small_cache = new CompletionPrefixCache(5, 3);

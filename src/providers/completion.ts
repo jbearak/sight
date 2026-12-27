@@ -1480,8 +1480,9 @@ export class CompletionProvider {
         // position.line) and a visible_forward_overlay scoped to the same
         // line. Without the line in the key, completions from one cursor
         // position could be served for another position on the same document
-        // version, producing stale/mis-scoped results.
-        const cache_context = `command:${position.line}`;
+        // version, producing stale/mis-scoped results. The programs also
+        // depend on the document, and versions count from 1 in each.
+        const cache_context = `command:${position.line}:${document.uri}`;
         const document_version = document.version || 0;
 
         // Check cache first
