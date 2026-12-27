@@ -218,8 +218,9 @@ const arbitrary_numbers = fc.constantFrom<fc.Arbitrary<number>>(
 );
 
 // Case, accents (composed or not), digit runs, punctuation, and strings
-// the collator calls equal. No invisible characters: next to an accent,
-// ICU's fr-CA rules can put a < b < c = a, which has no one right order.
+// the collator calls equal. No invisible characters, and no digits other
+// than ASCII ones: next to an accent in fr-CA, or an ASCII digit in da,
+// tr, ar or zh, ICU can put a < b < c = a, which has no one right order.
 const arbitrary_text = fc.oneof(
     fc.constantFrom(
         '', ' ', 'a', 'A', 'b', 'B', 'Z', 'z', '\u00e1', 'a\u0301', '\u00e4',
