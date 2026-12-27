@@ -80,6 +80,16 @@ export type RowReaderRequest =
         col_end: number;
         /** Set for a grid page, which may be dropped (page-queue.ts). */
         grid?: GridRows;
+        /** The variables to read, in place of the range. */
+        columns?: readonly number[];
+    }
+    | {
+        /** Longest text of each of `columns` in `rows`. */
+        id: number;
+        kind: 'textLengths';
+        rows: PageRows;
+        columns: readonly number[];
+        grid?: undefined;
     }
     | {
         /** Whole values of strLs a page sent as previews (for copying). */
@@ -113,6 +123,7 @@ export type RowReaderReply =
         rows: CellValue[][];
     }
     | { id: number; ok: true; kind: 'fullText'; texts: string[] }
+    | { id: number; ok: true; kind: 'textLengths'; lengths: number[][] }
     | { id: number; ok: false; reason: 'changed' }
     /** A grid page not read: newer ones took its place. */
     | { id: number; ok: false; reason: 'dropped' }
