@@ -167,11 +167,15 @@ function create_transport_connection(transport: TransportType): Connection {
         // Given a reader and a writer, the library no longer exits
         // when the client closes the input, as it does for a bare
         // stream; do that here.
-        const exit_with_input = (): void => {
+        const exit_with_client = (): void => {
             process.exit(shutdown_received ? 0 : 1);
         };
-        process.stdin.on('end', exit_with_input);
-        process.stdin.on('close', exit_with_input);
+        process.stdin.on('end', exit_with_client);
+        process.stdin.on('close', exit_with_client);
+        // Nor can it serve a client that has stopped reading. The
+        // library waits for a `close`, which Bun never sends here, and
+        // meanwhile logs each failed write with another write.
+        process.stdout.on('error', exit_with_client);
         const reader = new StreamMessageReader(process.stdin);
         const writer = restore_spellings(
             new StreamMessageWriter(process.stdout)
@@ -385,6 +389,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
     let gitignore_refresh_scheduled = false;
     let gitignore_change_seq = 0;
     let workspace_indexing_seq = 0;
+    // Requests for the client's folders, and the newest one answered.
+    let folder_request_count = 0;
+    let folder_request_in_use = 0;
 
     // Single source of truth for "which indexing-affecting settings are
     // currently reflected in the workspace index" (#223). Compared on both
@@ -572,10 +579,20 @@ export async function create_server(options: ServerOptions): Promise<void> {
         if (watchers.length === 0) {
             project_config_watch_registration = undefined;
         } else {
-            project_config_watch_registration = await connection.client.register(
-                DidChangeWatchedFilesNotification.type,
-                { watchers }
-            );
+            try {
+                project_config_watch_registration =
+                    await connection.client.register(
+                        DidChangeWatchedFilesNotification.type,
+                        { watchers }
+                    );
+            } catch (error) {
+                // Unwatched, the config still applies as it was read.
+                connection.console.log(
+                    'Project config watcher registration failed: ' +
+                    error_message(error)
+                );
+                return;
+            }
         }
         previous_registration?.dispose();
     }
@@ -1241,7 +1258,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
      * Tears down stale caches, re-roots resolvers, re-reads config,
      * and re-triggers the workspace scan and document revalidation.
      *
-     * Called from both onInitialized and onDidChangeWorkspaceFolders.
+     * Called at startup and on each folder change.
      */
     async function refresh_workspace_state(
         folder_paths: string[]
@@ -1314,6 +1331,61 @@ export async function create_server(options: ServerOptions): Promise<void> {
 
         // --- Scan workspace or mark complete ---
         configure_workspace_indexing(settings, folder_paths, false);
+    }
+
+    /**
+     * Ask the client for its workspace folders and switch to them.
+     *
+     * Prefer workspaceFolders (LSP 3.6+), fall back at startup to
+     * rootUri/rootPath from the initialize params for clients that don't
+     * support the workspaceFolders capability (e.g., Claude Code, Neovim
+     * single-file mode, Helix). They may answer with an error. After a
+     * folder change, an error leaves the workspace as it is.
+     */
+    async function load_workspace_folders(
+        reason: 'startup' | 'change'
+    ): Promise<void> {
+        const my_request = ++folder_request_count;
+        let folder_paths: string[] = [];
+        try {
+            const folders = await connection.workspace.getWorkspaceFolders();
+            folder_paths = (folders ?? [])
+                .map((my_folder) => uri_to_fs_path(my_folder.uri))
+                .filter((my_path): my_path is string => my_path !== undefined);
+        } catch (err) {
+            connection.console.log(
+                `[workspace] Client refused to list its folders: ${err}`
+            );
+            if (reason === 'change') return;
+        }
+        // Answers can arrive out of order.
+        if (my_request < folder_request_in_use) return;
+        folder_request_in_use = my_request;
+
+        // Fall back to rootUri/rootPath when workspaceFolders
+        // is empty (common with minimal CLI-based LSP clients)
+        if (
+            reason === 'startup' && folder_paths.length === 0 && init_root_uri
+        ) {
+            const root_path = init_root_uri.startsWith('file://')
+                ? uri_to_fs_path(init_root_uri)
+                : canonical_fs_path(init_root_uri);
+            if (root_path) {
+                folder_paths = [root_path];
+                connection.console.log(
+                    `[workspace] No workspaceFolders from client; using`
+                    + ` rootUri fallback: ${root_path}`
+                );
+            }
+        }
+
+        try {
+            await refresh_workspace_state(folder_paths);
+        } catch (err) {
+            connection.console.log(
+                `[workspace] Failed to load workspace state: ${err}`
+            );
+        }
     }
 
     /** Keep a revalidation until `uri`'s diagnostics are due. */
@@ -1763,51 +1835,14 @@ export async function create_server(options: ServerOptions): Promise<void> {
             handler_deps.dependency_graph = dependency_graph;
             handler_deps.rename_handler = rename_handler;
 
-            // Initialize workspace state.
-            // Prefer workspaceFolders (LSP 3.6+), fall back to rootUri/
-            // rootPath from the initialize params for clients that don't
-            // support the workspaceFolders capability (e.g., Claude Code,
-            // Neovim single-file mode, Helix).
-            connection.workspace.getWorkspaceFolders().then(
-                async (folders) => {
-                    let folder_paths = (folders ?? [])
-                        .map((my_folder) =>
-                            uri_to_fs_path(my_folder.uri)
-                        )
-                        .filter(
-                            (my_path): my_path is string =>
-                                my_path !== undefined
-                        );
-
-                    // Fall back to rootUri/rootPath when workspaceFolders
-                    // is empty (common with minimal CLI-based LSP clients)
-                    if (folder_paths.length === 0 && init_root_uri) {
-                        const root_path = init_root_uri.startsWith('file://')
-                            ? uri_to_fs_path(init_root_uri)
-                            : canonical_fs_path(init_root_uri);
-                        if (root_path) {
-                            folder_paths = [root_path];
-                            connection.console.log(
-                                `[workspace] No workspaceFolders from`
-                                + ` client; using rootUri fallback:`
-                                + ` ${root_path}`
-                            );
-                        }
-                    }
-
-                    try {
-                        await refresh_workspace_state(folder_paths);
-                    } catch (err) {
-                        connection.console.log(
-                            `[workspace] Failed to initialize` +
-                            ` workspace state: ${err}`
-                        );
-                    }
-                }
-            );
+            void load_workspace_folders('startup');
 
             if (server_capabilities.has_configuration_capability) {
-                connection.client.register(DidChangeConfigurationNotification.type, undefined);
+                connection.client.register(
+                    DidChangeConfigurationNotification.type, undefined
+                ).catch(() => {
+                    // The library has logged the client's refusal.
+                });
             }
             if (server_capabilities.has_workspace_folder_capability) {
                 connection.workspace.onDidChangeWorkspaceFolders(
@@ -1815,24 +1850,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
                         connection.console.log(
                             'Workspace folder change event received.'
                         );
-                        const folders = await connection.workspace
-                            .getWorkspaceFolders();
-                        const folder_paths = (folders ?? [])
-                            .map((my_folder) =>
-                                uri_to_fs_path(my_folder.uri)
-                            )
-                            .filter(
-                                (my_path): my_path is string =>
-                                    my_path !== undefined
-                            );
-                        try {
-                            await refresh_workspace_state(folder_paths);
-                        } catch (err) {
-                            connection.console.log(
-                                `[workspace] Failed to refresh` +
-                                ` workspace state: ${err}`
-                            );
-                        }
+                        await load_workspace_folders('change');
                     }
                 );
             }
