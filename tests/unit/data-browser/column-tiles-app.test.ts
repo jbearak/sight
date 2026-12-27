@@ -273,6 +273,143 @@ describe('data browser with column tiles: widths and hidden columns', () => {
         }))));
 });
 
+describe('data browser: the widths it saves', () => {
+    let measured: Record<string, number>;
+
+    beforeAll(async () => {
+        measured = await with_app({}, async my_app => my_app.screen().widths);
+    });
+
+    /** Resize a column; what is saved, less the width it was given. */
+    async function save(
+        app: AppHarness,
+        name: string
+    ): Promise<Record<string, number>> {
+        await app.resize_column(name, 199);
+        await app.settle();
+        expect(app.screen().widths[name]).toBe(199);
+        const { [name]: my_width, ...the_others } = app.sent.findLast(
+            my_message => my_message.type === 'columnWidthsChanged').widths;
+        expect(my_width).toBe(199);
+        return the_others;
+    }
+
+    /** Every width in `saved` is the measured one. */
+    function expect_measured(saved: Record<string, number>): void {
+        expect(saved).toEqual(Object.fromEntries(
+            Object.keys(saved).map(my_name => [my_name, measured[my_name]])
+        ));
+    }
+
+    const without = (...the_types: string[]): Partial<AppOptions> => ({
+        to_webview: (my_message, deliver) => {
+            if (!the_types.includes(my_message.type)) deliver(my_message);
+        },
+    });
+
+    it('leaves out columns it has yet to measure', async () => {
+        const saved = await with_app(without('textLengths'), async my_app => {
+            const my_saved = await save(my_app, 'q1');
+            expect_measured(my_saved);
+            // Those on screen are known from their cells.
+            expect(my_saved).toHaveProperty('q2');
+            return my_saved;
+        });
+        await with_app({
+            to_webview: (my_message, deliver) => deliver(
+                my_message.type === 'metadata'
+                    ? { ...my_message, stored_column_widths: saved }
+                    : my_message
+            ),
+        }, async my_app => {
+            expect(my_app.screen().widths).toEqual(measured);
+        });
+    });
+
+    it('leaves out every other column until the first rows arrive', () =>
+        with_app({ whole_rows: true, ...without('rowData') }, async my_app => {
+            expect(await save(my_app, 'q1')).toEqual({});
+        }));
+
+    it('leaves out strLs that are still being read', async () => {
+        const the_app: { sent?: any[] } = {};
+        await with_app({
+            to_webview: (my_message, deliver) => {
+                if (['textLengths', 'rowCells'].includes(my_message.type)) {
+                    return;
+                }
+                if (my_message.type === 'rowData') {
+                    const { columns } = the_app.sent?.find(my_request =>
+                        my_request.request_id === my_message.request_id
+                    ) ?? { columns: [] };
+                    for (const my_row of my_message.rows) {
+                        columns.forEach((my_col: number, j: number) => {
+                            if (my_col >= FIRST_STRL) {
+                                my_row[j] = { raw: null, pending: true };
+                            }
+                        });
+                    }
+                }
+                deliver(my_message);
+            },
+        }, async my_app => {
+            the_app.sent = my_app.sent;
+            await my_app.scroll_to({ x_px: 1_000_000 });
+            await my_app.settle();
+            const { cells, region } = my_app.screen();
+            expect(cells[0][FIRST_STRL - region!.x]).toBe('');
+            const my_saved = await save(my_app, 'q1');
+            expect_measured(my_saved);
+            expect(Object.keys(my_saved).filter(my_name =>
+                my_name.startsWith('open'))).toEqual([]);
+        });
+    });
+
+    // `widths.constructor` is a function on any object.
+    for (const my_types of [['textLengths'], []]) {
+        const my_state = my_types.length ? 'not yet' : 'already';
+        it(`handles a variable named constructor, ${my_state} measured`, () =>
+            with_app({
+                to_webview: (my_message, deliver) => {
+                    if (my_types.includes(my_message.type)) return;
+                    if (my_message.type === 'metadata') {
+                        my_message.variables.find((my_variable: any) =>
+                            my_variable.name === 'q300').name = 'constructor';
+                    }
+                    deliver(my_message);
+                },
+            }, async my_app => {
+                expect(my_app.screen().widths.constructor)
+                    .toBe(measured.q300);
+                const my_saved = await save(my_app, 'q1');
+                expect(Object.hasOwn(my_saved, 'constructor'))
+                    .toBe(my_types.length === 0);
+            }));
+    }
+
+    it('forgets the widths of the last file in the same panel', async () => {
+        const my_other = path.join(the_dir, 'other.dta');
+        fs.copyFileSync(the_path, my_other);
+        let is_holding = false;
+        await with_app({
+            to_webview: (my_message, deliver) => {
+                if (is_holding && my_message.type === 'textLengths') return;
+                deliver(my_message);
+            },
+        }, async my_app => {
+            await my_app.resize_column('q300', 199);
+            await my_app.settle();
+            is_holding = true;
+            await my_app.panel.refresh({
+                version: 1, uuid: 'other', name: 'other', dtapath: my_other,
+                N: 0, k: 0, replace: false, subsetted: false,
+            }, my_other);
+            await my_app.settle();
+            expect_measured(await save(my_app, 'q1'));
+        });
+    });
+});
+
 describe('data browser with column tiles: what it reads', () => {
     it('asks for the columns on screen, and whole rows ask for all', async () => {
         const my_whole = await with_app({ whole_rows: true }, async my_app => {

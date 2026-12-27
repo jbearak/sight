@@ -24,6 +24,10 @@ interface GridProps {
     getCellsForSelection(rect: glide.Rectangle): any;
     onGridSelectionChange(selection: glide.GridSelection): void;
     onVisibleRegionChanged(region: glide.Rectangle): void;
+    onColumnResizeEnd(
+        column: { title: string }, width: number, index: number,
+        width_with_grow: number
+    ): void;
 }
 
 /** What the grid shows, and where it is scrolled to. */
