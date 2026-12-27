@@ -411,6 +411,47 @@ describe('DiagnosticsProvider', () => {
             expect(resolve_count).toBe(1);
             expect(second).toBe(first);
         });
+
+        it('keeps cached diagnostics for only the newest version', async () => {
+            const document_1 = create_document_state('gen x = 1\n', 1);
+            const document_2 = create_document_state('gen x = 2\n', 2);
+            const other_config: StataLSPConfig = {
+                ...DEFAULT_CONFIG,
+                adoPaths: ['/other/ado'],
+            };
+            const scope_resolver = new ScopeResolver();
+            let resolve_count = 0;
+            scope_resolver.resolve = async () => {
+                resolve_count++;
+                return create_empty_resolved_scope();
+            };
+            const run = (
+                document: DocumentState,
+                config: StataLSPConfig = DEFAULT_CONFIG
+            ): Promise<Diagnostic[]> => provider.get_diagnostics(
+                document, config, undefined, scope_resolver);
+
+            const old_result = await run(document_1);
+            const new_result = await run(document_2);
+            const other_result = await run(document_2, other_config);
+            expect(resolve_count).toBe(3);
+
+            // Each configuration of the newest version still hits.
+            expect(await run(document_2)).toBe(new_result);
+            expect(await run(document_2, other_config)).toBe(other_result);
+            expect(resolve_count).toBe(3);
+
+            // The older version was dropped, so it is computed again.
+            const recomputed = await run(document_1);
+            expect(resolve_count).toBe(4);
+            expect(recomputed).not.toBe(old_result);
+            expect(recomputed).toEqual(old_result);
+
+            // That late run must not evict the newest version.
+            expect(await run(document_2)).toBe(new_result);
+            expect(await run(document_2, other_config)).toBe(other_result);
+            expect(resolve_count).toBe(4);
+        });
     });
 
     describe('publish_diagnostics', () => {
