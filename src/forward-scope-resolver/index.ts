@@ -27,7 +27,11 @@ import {
     MacroSymbol,
     StataDiagnosticCode,
 } from '../types';
-import { create_empty_symbol_table, merge_symbol_tables } from '../analyzer';
+import {
+    create_empty_symbol_table,
+    merge_symbol_tables,
+    merge_symbol_tables_into,
+} from '../analyzer';
 import { ScopeResolver } from '../scope-resolver';
 import {
     ascii_case_fold,
@@ -735,7 +739,7 @@ export class ForwardScopeResolver {
         my_stack.add(file_uri);
 
         const the_call_sites: ForwardCallSite[] = [];
-        let accumulated_symbols = create_empty_symbol_table();
+        const accumulated_symbols = create_empty_symbol_table();
 
         // Build the working-directory timeline for THIS file's in-script `cd`
         // commands (issue #252), starting from the call-site WD inherited into
@@ -1126,7 +1130,7 @@ export class ForwardScopeResolver {
             });
 
             // Accumulate symbols
-            accumulated_symbols = merge_symbol_tables(accumulated_symbols, inherited_symbols);
+            merge_symbol_tables_into(accumulated_symbols, inherited_symbols);
 
             // Recursively resolve callee's forward calls
             if (callee_result.forward_calls.length > 0) {
@@ -1217,7 +1221,7 @@ export class ForwardScopeResolver {
                     });
                 }
 
-                accumulated_symbols = merge_symbol_tables(
+                merge_symbol_tables_into(
                     accumulated_symbols,
                     nested_result.symbols
                 );

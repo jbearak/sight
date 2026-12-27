@@ -38,7 +38,11 @@ import { HoverProvider } from './providers/hover';
 import { DefinitionProvider } from './providers/definition';
 import { ReferencesProvider } from './providers/references';
 import { SymbolProvider } from './providers/symbols';
-import { CodeFormatter } from './providers/formatter';
+import {
+    CodeFormatter,
+    parse_for_formatting,
+    type FormatterInput,
+} from './providers/formatter';
 import { WorkspaceIndexer } from './indexer';
 import { StataLSPConfig } from './types';
 import { ContextTracker } from './context-tracker';
@@ -48,6 +52,7 @@ import { ForwardScopeResolver } from './forward-scope-resolver';
 import { DependencyGraph } from './dependency-graph';
 import { RenameHandler } from './utils/file-rename-handler';
 import { DebounceManager, DocumentDebounceManager } from './utils/debounce-manager';
+import { logger } from './utils/logger';
 import * as fs from 'fs';
 import { expand_includes, IncludeResolver } from './utils/include-expander';
 import { extract_marker_names } from './utils/marker-scanner';
@@ -74,6 +79,8 @@ export interface HandlerDependencies {
     dependency_graph: DependencyGraph | null;
     rename_handler: RenameHandler | null;
     get_document_settings: (uri: string) => Promise<StataLSPConfig>;
+    /** The text of an open document, with every edit received so far. */
+    get_open_text?: (uri: string) => string | undefined;
     connection: {
         sendDiagnostics: (params: { uri: string; diagnostics: Diagnostic[] }) => void;
         console: { log: (msg: string) => void };
@@ -288,7 +295,7 @@ export function create_completion_handler(
 ): (params: CompletionParams, token?: CancellationToken) => Promise<CompletionList> {
     return async (params: CompletionParams, token?: CancellationToken): Promise<CompletionList> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         // Wait for any pending document updates to ensure we have the latest state
         await deps.document_store.wait_for_update(params.textDocument.uri);
 
@@ -425,7 +432,7 @@ export function create_hover_handler(
 ): (params: HoverParams, token?: CancellationToken) => Promise<Hover | null> {
     return async (params: HoverParams, token?: CancellationToken): Promise<Hover | null> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
         const document_state = deps.document_store.get(params.textDocument.uri);
         if (!document_state || !deps.hover_provider) {
@@ -462,7 +469,7 @@ export function create_definition_handler(
 ): (params: DefinitionParams, token?: CancellationToken) => Promise<Definition | null> {
     return async (params: DefinitionParams, token?: CancellationToken): Promise<Definition | null> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
         const document_state = deps.document_store.get(params.textDocument.uri);
         if (!document_state || !deps.definition_provider) {
@@ -497,7 +504,7 @@ export function create_references_handler(
 ): (params: ReferenceParams, token?: CancellationToken) => Promise<Location[] | null> {
     return async (params: ReferenceParams, token?: CancellationToken): Promise<Location[] | null> => {
         // Wait for any pending debounce to complete (Req 10.2)
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
         const document_state = deps.document_store.get(params.textDocument.uri);
         if (!document_state || !deps.references_provider) {
@@ -525,10 +532,10 @@ export function create_references_handler(
  */
 export function create_document_symbol_handler(
     deps: HandlerDependencies
-): (params: DocumentSymbolParams) => Promise<DocumentSymbol[]> {
-    return async (params: DocumentSymbolParams): Promise<DocumentSymbol[]> => {
+): (params: DocumentSymbolParams, token?: CancellationToken) => Promise<DocumentSymbol[]> {
+    return async (params: DocumentSymbolParams, token?: CancellationToken): Promise<DocumentSymbol[]> => {
         // Wait for any pending debounce to complete before reading state
-        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri);
+        await deps.debounce_manager?.wait_for_debounce(params.textDocument.uri, token);
         await deps.document_store.wait_for_update(params.textDocument.uri);
 
         const document_state = deps.document_store.get(params.textDocument.uri);
@@ -562,6 +569,31 @@ export function create_workspace_symbol_handler(
 }
 
 /**
+ * The document as the client has it now, for formatting.
+ *
+ * Edits reach the document store only once they are debounced. The
+ * formatter replaces the whole document, so starting from the store's
+ * older text would undo them. Await nothing between this call and the
+ * reply: another edit could come in.
+ */
+function document_to_format(
+    deps: HandlerDependencies,
+    uri: string
+): FormatterInput | undefined {
+    const stored = deps.document_store.get(uri);
+    const text = deps.get_open_text?.(uri);
+    if (text === undefined || text === stored?.content) {
+        return stored;
+    }
+    try {
+        return parse_for_formatting(text);
+    } catch (error) {
+        logger.warn(`Could not parse ${uri} to format it: ${error}`);
+        return undefined;
+    }
+}
+
+/**
  * Creates the document formatting handler.
  *
  * @param deps - Handler dependencies
@@ -571,13 +603,12 @@ export function create_formatting_handler(
     deps: HandlerDependencies
 ): (params: DocumentFormattingParams) => Promise<TextEdit[]> {
     return async (params: DocumentFormattingParams): Promise<TextEdit[]> => {
-        const document_state = deps.document_store.get(params.textDocument.uri);
+        // Get document settings for comment formatting configuration
+        const settings = await deps.get_document_settings(params.textDocument.uri);
+        const document_state = document_to_format(deps, params.textDocument.uri);
         if (!document_state || !deps.formatter_provider) {
             return [];
         }
-
-        // Get document settings for comment formatting configuration
-        const settings = await deps.get_document_settings(params.textDocument.uri);
 
         // Use comment normalization if enabled
         if (settings.formatting.normalizeCommentStyle) {
@@ -607,13 +638,12 @@ export function create_range_formatting_handler(
     deps: HandlerDependencies
 ): (params: DocumentRangeFormattingParams) => Promise<TextEdit[]> {
     return async (params: DocumentRangeFormattingParams): Promise<TextEdit[]> => {
-        const document_state = deps.document_store.get(params.textDocument.uri);
+        // Get document settings for comment formatting configuration
+        const settings = await deps.get_document_settings(params.textDocument.uri);
+        const document_state = document_to_format(deps, params.textDocument.uri);
         if (!document_state || !deps.formatter_provider) {
             return [];
         }
-
-        // Get document settings for comment formatting configuration
-        const settings = await deps.get_document_settings(params.textDocument.uri);
 
         // Use comment normalization if enabled
         if (settings.formatting.normalizeCommentStyle) {
