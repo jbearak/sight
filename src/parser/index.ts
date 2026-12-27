@@ -425,8 +425,13 @@ export class StataParser {
   private parseStatement(consume_terminator = true): StataNode | null {
     // Collect trivia at the beginning of the statement. Trivia-only lines (e.g. comment-only)
     // should attach to the next real node, so we carry it forward via pending_trivia.
-    const leading_trivia = [...this.pending_trivia, ...this.collectTrivia()];
+    // Extend that list in place: copying it for each line of a long comment
+    // run costs O(n^2).
+    const leading_trivia = this.pending_trivia;
     this.pending_trivia = [];
+    for (const my_trivia of this.collectTrivia()) {
+      leading_trivia.push(my_trivia);
+    }
 
     if (this.isAtEnd()) {
       this.pending_trivia = leading_trivia;

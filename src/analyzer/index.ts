@@ -43,6 +43,7 @@ import {
     expand_loop_body,
     scan_macro_refs,
     BindingFrame,
+    ExpandedLoopMacro,
 } from './loop-expander';
 import { is_valid_identifier } from './option-argument-parser';
 import { whole_word_item } from '../utils/name-words';
@@ -50,6 +51,7 @@ import {
     extract_c_local_arg_positions,
     first_token_at_or_after,
     program_drop_targets,
+    tokens_within,
 } from './c-local-arg-positions';
 import { NamePrefixIndex } from './name-prefix-index';
 import {
@@ -93,6 +95,14 @@ export interface SemanticDiagnostic {
     // definitions exist only inside other program bodies in the same
     // file, so the provider can emit a scope-isolation message (#145).
     scope_isolation?: { defined_in_programs: string[] };
+}
+
+/** Program scopes looked up by the reference passes. */
+interface ProgramScopeIndex {
+    /** By `ScopeInfo.range`, the program node's own range object. */
+    by_range: Map<Range, ScopeInfo>;
+    /** Scopes that define each local, in `current_scopes` order. */
+    by_local: Map<string, ScopeInfo[]>;
 }
 
 // Result of a scoped local-macro reference lookup (issue #261). The
@@ -473,6 +483,9 @@ export class SemanticAnalyzer {
     // lookups can reach the do-file scope (index 0) and the scope-
     // isolation scan without threading it through every signature.
     private current_scopes: ScopeInfo[] = [];
+    // Program scopes of `current_scopes` by body range and by local name;
+    // see `program_scope_index`.
+    private program_scopes: ProgramScopeIndex | undefined;
     // Lines whose statement ///-continues onto the next physical line,
     // from the in-flight analyze() call's token stream. Lets program
     // scopes record where a continued header actually ends (#273).
@@ -539,6 +552,7 @@ export class SemanticAnalyzer {
         };
         scopes.push(dofile_scope);
         this.current_scopes = scopes;
+        this.program_scopes = undefined;
 
         // First pass: extract comment directives
         this.extract_comment_directives(ast);
@@ -583,6 +597,7 @@ export class SemanticAnalyzer {
         this.tokens = undefined;
         this.current_diagnostics = [];
         this.current_scopes = [];
+        this.program_scopes = undefined;
 
         return {
             symbols,
@@ -2414,14 +2429,19 @@ export class SemanticAnalyzer {
         // stale pre-loop value would fabricate a specific name unrelated to any
         // runtime iteration.
         //
-        // Snapshot the pre-loop macros (cloning additional_definitions so body
-        // redefinitions cannot retroactively poison the fold) so the fold sees
-        // only macros visible before the loop, and expand AFTER the body is
-        // walked so a body-literal definition of the same concrete name remains
-        // the primary symbol.
+        // The fold must see only the macros visible before the loop, so expand
+        // BEFORE the body is walked, while the maps hold exactly those. Nothing
+        // has to be copied, and no write in the body can reach the fold. Inject
+        // the names AFTER the walk so a body-literal definition of the same
+        // concrete name remains the primary symbol.
+        //
+        // What the body's commands write also decides which names expand, and
+        // that depends on the programs defined so far. A body that defines a
+        // program itself (rare) must therefore expand after the walk, against
+        // a snapshot of the pre-loop macros.
         const can_expand =
             guaranteed && this.tokens != null && this.nonexec_conditional_depth === 0;
-        const pre_loop_macros = can_expand
+        const pre_loop_macros = can_expand && this.defines_program(node.body)
             ? this.snapshot_macro_maps(scoped_macros)
             : undefined;
         if (!guaranteed) {
@@ -2439,63 +2459,26 @@ export class SemanticAnalyzer {
             this.loop_iter_stack.push({ var: node.loopVar!, dynamic: !pushed });
         }
         try {
+            let the_expanded = can_expand && !pre_loop_macros
+                ? this.expand_loop(node, scoped_macros, symbols, current_scope)
+                : [];
+
             // Process loop body with the same scope (loop doesn't create new
             // scope). build_symbols_in_body tracks cd-nesting depth (issue #252).
             this.build_symbols_in_body(node.body, symbols, current_scope, all_scopes);
 
-            if (can_expand && pre_loop_macros && this.tokens) {
-                const the_expanded = expand_loop_body(
-                    node,
-                    this.tokens,
-                    this.loop_frames,
-                    pre_loop_macros,
-                    // Let the expander poison a helper that the loop body
-                    // reassigns via an analyzer-known macro-creating construct
-                    // (e.g. `levelsof ..., local(suffix)` or a Mata
-                    // `st_local("suffix", ...)`) before a later constructed name
-                    // interpolates it.
-                    (statement) => {
-                        const mata_redefs = this.get_mata_setter_redefinitions(
-                            statement
-                        );
-                        const names = mata_redefs.names;
-                        if (statement.type !== 'command') {
-                            return mata_redefs;
-                        }
-                        const the_writes = command_macro_writes(
-                            statement,
-                            this.macro_write_context(symbols, current_scope)
-                        );
-                        for (const my_write of the_writes.writes) {
-                            names.push({ scope: my_write.scope, name: my_write.name });
-                        }
-                        // `macro drop` clears global macros.
-                        for (const my_name of the_writes.dropped_globals) {
-                            names.push({ scope: 'global', name: my_name });
-                        }
-                        // A write or drop whose target name is known only
-                        // at run time (`` local(`i') ``, `macro drop _all`).
-                        const unknown =
-                            mata_redefs.unknown || the_writes.unknown_target;
-                        return { names, unknown };
-                    },
-                    { allow_maybe_unexecuted_ranges: this.nonexec_range_stack },
-                    // Iterators of enclosing DYNAMIC loops are rebound to unknown
-                    // runtime values, so a constructed name interpolating one
-                    // must stay unresolved rather than fold a stale pre-loop
-                    // value. An inner static loop reusing the name is excluded —
-                    // its static frame supplies the binding (see
-                    // `dynamic_iterator_shadow_set`).
-                    this.dynamic_iterator_shadow_set()
+            if (pre_loop_macros) {
+                the_expanded = this.expand_loop(
+                    node, pre_loop_macros, symbols, current_scope
                 );
-                for (const my_macro of the_expanded) {
-                    this.inject_expanded_macro(
-                        my_macro,
-                        symbols,
-                        current_scope,
-                        node_index
-                    );
-                }
+            }
+            for (const my_macro of the_expanded) {
+                this.inject_expanded_macro(
+                    my_macro,
+                    symbols,
+                    current_scope,
+                    node_index
+                );
             }
         } finally {
             if (!guaranteed) {
@@ -2529,6 +2512,71 @@ export class SemanticAnalyzer {
     }
 
     /**
+     * The concrete macros that `node`'s constructed names define, folded
+     * against `pre_loop_macros`. Called while this loop's frame is active.
+     */
+    private expand_loop(
+        node: ControlFlowNode,
+        pre_loop_macros: Pick<SymbolTable, 'localMacros' | 'globalMacros'>,
+        symbols: SymbolTable,
+        current_scope: ScopeInfo
+    ): ExpandedLoopMacro[] {
+        return expand_loop_body(
+            node,
+            this.tokens ?? [],
+            this.loop_frames,
+            pre_loop_macros,
+            // Let the expander poison a helper that the loop body
+            // reassigns via an analyzer-known macro-creating construct
+            // (e.g. `levelsof ..., local(suffix)` or a Mata
+            // `st_local("suffix", ...)`) before a later constructed name
+            // interpolates it.
+            (statement) => {
+                const mata_redefs = this.get_mata_setter_redefinitions(
+                    statement
+                );
+                const names = mata_redefs.names;
+                if (statement.type !== 'command') {
+                    return mata_redefs;
+                }
+                const the_writes = command_macro_writes(
+                    statement,
+                    this.macro_write_context(symbols, current_scope)
+                );
+                for (const my_write of the_writes.writes) {
+                    names.push({ scope: my_write.scope, name: my_write.name });
+                }
+                // `macro drop` clears global macros.
+                for (const my_name of the_writes.dropped_globals) {
+                    names.push({ scope: 'global', name: my_name });
+                }
+                // A write or drop whose target name is known only
+                // at run time (`` local(`i') ``, `macro drop _all`).
+                const unknown =
+                    mata_redefs.unknown || the_writes.unknown_target;
+                return { names, unknown };
+            },
+            { allow_maybe_unexecuted_ranges: this.nonexec_range_stack },
+            // Iterators of enclosing DYNAMIC loops are rebound to unknown
+            // runtime values, so a constructed name interpolating one
+            // must stay unresolved rather than fold a stale pre-loop
+            // value. An inner static loop reusing the name is excluded —
+            // its static frame supplies the binding (see
+            // `dynamic_iterator_shadow_set`).
+            this.dynamic_iterator_shadow_set()
+        );
+    }
+
+    /** True if `nodes` define a program at any depth. */
+    private defines_program(nodes: StataNode[]): boolean {
+        return nodes.some((my_node) => {
+            const the_body = nested_statements(my_node);
+            return my_node.type === 'program'
+                || (the_body !== undefined && this.defines_program(the_body));
+        });
+    }
+
+    /**
      * The loop expander runs before the analyzer's whole-file Mata setter pass.
      * Reuse that scanner on this embedded-block statement's token slice so a
      * preceding `st_local("helper", ...)` / `st_global("HELPER", ...)` poisons
@@ -2548,11 +2596,7 @@ export class SemanticAnalyzer {
             return { names: [], unknown: false };
         }
 
-        const the_tokens = this.tokens.filter(
-            token =>
-                this.compare_positions(token.range.start, statement.range.start) >= 0 &&
-                this.compare_positions(token.range.end, statement.range.end) <= 0
-        );
+        const the_tokens = tokens_within(this.tokens, statement.range);
         if (the_tokens.length === 0) {
             return { names: [], unknown: false };
         }
@@ -2758,6 +2802,37 @@ export class SemanticAnalyzer {
     }
 
     /**
+     * Index the program scopes on first use. Only the reference passes may
+     * call this: every scope and local is registered by then, so the index
+     * cannot go stale before `analyze` drops it.
+     */
+    private program_scope_index(): ProgramScopeIndex {
+        if (this.program_scopes !== undefined) {
+            return this.program_scopes;
+        }
+        const by_range = new Map<Range, ScopeInfo>();
+        const by_local = new Map<string, ScopeInfo[]>();
+        for (const my_scope of this.current_scopes) {
+            if (my_scope.type !== 'program') {
+                continue;
+            }
+            if (!by_range.has(my_scope.range)) {
+                by_range.set(my_scope.range, my_scope);
+            }
+            for (const my_name of my_scope.localMacros.keys()) {
+                const the_scopes = by_local.get(my_name);
+                if (the_scopes) {
+                    the_scopes.push(my_scope);
+                } else {
+                    by_local.set(my_name, [my_scope]);
+                }
+            }
+        }
+        this.program_scopes = { by_range, by_local };
+        return this.program_scopes;
+    }
+
+    /**
      * Detect undefined macro and variable references.
      * @param inside_program - When true, suppresses undefined global macro
      *   diagnostics because the program may be called after globals are defined.
@@ -2797,11 +2872,9 @@ export class SemanticAnalyzer {
             // body. If the match ever fails, keeping the enclosing
             // scope reproduces the pre-split (suppressive) behavior —
             // a miss, never a false positive.
-            const program_scope = this.current_scopes.find(
-                my_scope =>
-                    my_scope.type === 'program' &&
-                    my_scope.range === node.range
-            ) ?? current_scope;
+            const program_scope =
+                this.program_scope_index().by_range.get(node.range)
+                ?? current_scope;
             this.detect_undefined_references(node.body, symbols, diagnostics, reported_ranges, program_scope);
             return;
         }
@@ -3178,11 +3251,10 @@ export class SemanticAnalyzer {
 
         if (!same_name_in_visible_scope) {
             const the_program_names = new Set<string>();
-            for (const my_scope of this.current_scopes) {
-                if (my_scope === reference_scope) {
-                    continue;
-                }
-                if (my_scope.type !== 'program' || !my_scope.program_name) {
+            const the_defining_scopes =
+                this.program_scope_index().by_local.get(name) ?? [];
+            for (const my_scope of the_defining_scopes) {
+                if (my_scope === reference_scope || !my_scope.program_name) {
                     continue;
                 }
                 // A redeclared program's other bodies share the
@@ -3200,9 +3272,7 @@ export class SemanticAnalyzer {
                 ) {
                     continue;
                 }
-                if (my_scope.localMacros.has(name)) {
-                    the_program_names.add(my_scope.program_name);
-                }
+                the_program_names.add(my_scope.program_name);
             }
             if (the_program_names.size > 0) {
                 return {
@@ -3412,6 +3482,10 @@ export class SemanticAnalyzer {
         scopes: ScopeInfo[]
     ): boolean {
         let saw_unknown_setter = false;
+        // Macros given another definition by this pass. Their definitions
+        // are sorted once at the end: sorting after each setter costs
+        // O(n^2) when one name is set n times.
+        const the_redefined = new Set<MacroSymbol>();
 
         // Track whether we are inside a Mata block / inline expression:
         //   'inline'      — `mata: <expr>`, ends at the statement terminator
@@ -4010,7 +4084,7 @@ export class SemanticAnalyzer {
             const owning_scope =
                 this.find_enclosing_scope(scopes, token.range.start);
 
-            this.register_mata_macro(
+            const redefined = this.register_mata_macro(
                 macro_name,
                 scope,
                 name_token.range,
@@ -4018,6 +4092,14 @@ export class SemanticAnalyzer {
                 owning_scope,
                 symbols,
                 visibility_start
+            );
+            if (redefined) {
+                the_redefined.add(redefined);
+            }
+        }
+        for (const my_symbol of the_redefined) {
+            my_symbol.additional_definitions?.sort((a, b) =>
+                this.compare_ranges(a.location.range, b.location.range)
             );
         }
         return saw_unknown_setter;
@@ -4028,7 +4110,8 @@ export class SemanticAnalyzer {
      * First-definition-wins: if this token-only definition appears earlier
      * than the current primary, promote it and move the old primary into
      * `additional_definitions`; otherwise record it as an additional
-     * definition in source order.
+     * definition. Returns the macro that gained an additional definition,
+     * if any: the caller puts those in source order.
      */
     /**
      * Maintain the compatibility flat view `symbols.localMacros` after a
@@ -4089,14 +4172,14 @@ export class SemanticAnalyzer {
         owning_scope: ScopeInfo,
         symbols: SymbolTable,
         visibility_start?: { line: number; character: number }
-    ): void {
+    ): MacroSymbol | undefined {
         // System globals (e.g. `S_DATE`) are always defined. Registering a
         // forward-only symbol for an `st_global("S_DATE", ...)` setter would
         // shadow the `is_system_global` fallback in `is_macro_defined` and
         // make an EARLIER `$S_DATE` reference report as undefined. Leave them
         // to the fallback.
         if (scope === 'global' && this.is_system_global(name)) {
-            return;
+            return undefined;
         }
 
         // Locals get scoped identity (issue #261): existence/promotion is
@@ -4126,7 +4209,7 @@ export class SemanticAnalyzer {
             if (scope === 'local') {
                 this.publish_flat_local(symbols, owning_scope, new_symbol);
             }
-            return;
+            return undefined;
         }
 
         if (this.is_mata_definition_before(definition_line, range, existing)) {
@@ -4136,7 +4219,6 @@ export class SemanticAnalyzer {
                 old_primary,
                 ...(existing.additional_definitions ?? []),
             ];
-            this.sort_additional_definitions(new_symbol.additional_definitions);
             symbol_map.set(name, new_symbol);
             if (scope === 'local') {
                 this.publish_flat_local(
@@ -4146,7 +4228,7 @@ export class SemanticAnalyzer {
                     existing
                 );
             }
-            return;
+            return new_symbol;
         }
 
         if (!existing.additional_definitions) {
@@ -4155,7 +4237,7 @@ export class SemanticAnalyzer {
         existing.additional_definitions.push(
             this.macro_symbol_to_additional_definition(new_symbol)
         );
-        this.sort_additional_definitions(existing.additional_definitions);
+        return existing;
     }
 
     private macro_symbol_to_additional_definition(symbol: MacroSymbol): {
@@ -4176,18 +4258,6 @@ export class SemanticAnalyzer {
             line: symbol.location.range.start.line,
             location: symbol.location,
         };
-    }
-
-    private sort_additional_definitions(
-        definitions: Array<{
-            index: number;
-            line: number;
-            location: { uri: string; range: Range };
-        }>
-    ): void {
-        definitions.sort((a, b) =>
-            this.compare_ranges(a.location.range, b.location.range)
-        );
     }
 
     /**
@@ -5011,6 +5081,36 @@ export function merge_symbol_tables(base: SymbolTable, overlay: SymbolTable): Sy
         scalars: new Map([...base.scalars, ...overlay.scalars]),
         matrices: new Map([...base.matrices, ...overlay.matrices]),
     };
+}
+
+/**
+ * Merge `overlay` into `target` in place, with the entry order and
+ * precedence of merge_symbol_tables. For folding many tables into one
+ * accumulator without copying it at each step. Only pass a `target` that
+ * nothing else holds; `overlay` is read, never changed.
+ */
+export function merge_symbol_tables_into(
+    target: SymbolTable,
+    overlay: SymbolTable
+): void {
+    for (const [my_name, my_symbol] of overlay.programs) {
+        target.programs.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.localMacros) {
+        target.localMacros.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.globalMacros) {
+        target.globalMacros.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.variables) {
+        target.variables.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.scalars) {
+        target.scalars.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.matrices) {
+        target.matrices.set(my_name, my_symbol);
+    }
 }
 
 /**

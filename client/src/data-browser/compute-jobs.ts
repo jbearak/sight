@@ -18,6 +18,7 @@ import {
     missing_cell,
     type BrowserVariable,
     type Column,
+    type DictionaryColumn,
     type PageCell,
 } from './dta-source.js';
 import {
@@ -41,6 +42,11 @@ export interface ColumnSource {
     readonly variables: readonly BrowserVariable[];
     readonly value_label_tables: Map<string, Map<number, string>>;
     read_columns(col_indices: readonly number[]): Map<number, Column>;
+    /** Strings as dictionaries where their values repeat. */
+    read_columns(
+        col_indices: readonly number[],
+        strings: 'dictionary'
+    ): Map<number, Column | DictionaryColumn>;
 }
 
 /** An empty column, for a column a read did not return. */
@@ -164,6 +170,17 @@ function filter_columns_needed(
     return the_active.map(my_entry => my_entry.col_index);
 }
 
+/** A column as a filter tests it, with one string per row. */
+function plain_column(column: Column | DictionaryColumn): Column {
+    if (column.kind !== 'dictionary') return column;
+    const { codes, values } = column;
+    const the_strings: string[] = new Array(codes.length);
+    for (let i = 0; i < codes.length; i++) {
+        the_strings[i] = values[codes[i]];
+    }
+    return { kind: 'string', values: the_strings };
+}
+
 function run_order_job(job: OrderJob, source: ColumnSource): OrderResult {
     const the_sort_columns = sort_columns_needed(source, job.sort);
     const the_filter_columns = filter_columns_needed(source, job.filter);
@@ -173,9 +190,12 @@ function run_order_job(job: OrderJob, source: ColumnSource): OrderResult {
             ...(the_filter_columns ?? []),
         ]),
     ];
-    const the_values = the_needed.length > 0
-        ? source.read_columns(the_needed)
-        : new Map<number, Column>();
+    let the_values = new Map<number, Column | DictionaryColumn>();
+    if (the_sort_columns) {
+        the_values = source.read_columns(the_needed, 'dictionary');
+    } else if (the_needed.length > 0) {
+        the_values = source.read_columns(the_needed);
+    }
 
     let my_permutation: Uint32Array | null = null;
     if (the_sort_columns && job.sort) {
@@ -209,7 +229,9 @@ function run_order_job(job: OrderJob, source: ColumnSource): OrderResult {
         for (const my_col_index of new Set(the_filter_columns)) {
             const my_var = source.variables[my_col_index];
             the_columns.set(my_col_index, {
-                column: the_values.get(my_col_index) ?? NO_COLUMN,
+                column: plain_column(
+                    the_values.get(my_col_index) ?? NO_COLUMN
+                ),
                 is_timestamp: is_timestamp_format(my_var.format),
             });
         }
