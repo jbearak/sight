@@ -40,19 +40,34 @@ function separate_walk(root: string, basename: string): string | null {
     return null;
 }
 
-function separate_lookup(
+/**
+ * Whether the resolver takes a file directly in a search directory. Asks
+ * `access`, as it does: in Bun on Windows that accepts a dangling link,
+ * and `existsSync` does not.
+ */
+async function is_taken_directly(file_path: string): Promise<boolean> {
+    try {
+        await fs.promises.access(file_path);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function separate_lookup(
     the_search_dirs: string[],
     the_roots: string[],
     topic: string
-): string | null {
+): Promise<string | null> {
     const my_basename = `${topic}.sthlp`;
     for (const my_dir of the_search_dirs) {
         const the_direct = [
             path.join(my_dir, topic.charAt(0).toLowerCase(), my_basename),
             path.join(my_dir, my_basename),
         ];
-        const my_direct = the_direct.find(my_path => fs.existsSync(my_path));
-        if (my_direct) return my_direct;
+        for (const my_path of the_direct) {
+            if (await is_taken_directly(my_path)) return my_path;
+        }
         if (!the_roots.includes(my_dir)) continue;
         const my_match = separate_walk(my_dir, my_basename);
         if (my_match) return my_match;
@@ -130,7 +145,7 @@ describe('shared .sthlp walk', () => {
                     for (const my_topic of the_topics) {
                         expect(await indexer.resolve_sthlp_file(
                             my_topic, the_walks
-                        )).toBe(separate_lookup(
+                        )).toBe(await separate_lookup(
                             [...the_roots, ado], the_roots, my_topic
                         ));
                     }
