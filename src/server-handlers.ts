@@ -258,6 +258,9 @@ export function create_initialize_handler(
             result.capabilities.workspace = {
                 workspaceFolders: {
                     supported: true,
+                    // Else the library registers for them at run time, and
+                    // a client that refuses crashes the server.
+                    changeNotifications: true,
                 },
             };
         }
