@@ -13,6 +13,7 @@ import {
     is_asterisk_delimiter,
     is_standalone_heading,
     count_delimiter_chars,
+    is_delimiter_only,
     extract_sections,
     extract_block_comment_heading,
     DelimiterKind,
@@ -308,7 +309,8 @@ describe('Section Detector Property Tests - Stata Outline Improvements', () => {
                 ' ', '_', '-', '(', ')', '[', ']', ':', ';', ',', '.'
             );
             return fc.stringOf(my_char, { minLength: 3, maxLength: 50 })
-                .filter((s) => s.trim().length >= 3); // Ensure non-trivial content
+                // Only dashes would be a divider, not a heading
+                .filter((s) => s.trim().length >= 3 && !is_delimiter_only(s));
         }
 
         /**
@@ -754,7 +756,8 @@ describe('Section Detector Property Tests - Stata Outline Improvements', () => {
                 ' ', '_', '-', '(', ')', '[', ']', ':', ';', ',', '.'
             );
             return fc.stringOf(my_char, { minLength: 3, maxLength: 50 })
-                .filter((s) => s.trim().length >= 3); // Ensure non-trivial content
+                // Only dashes would be a divider, not a heading
+                .filter((s) => s.trim().length >= 3 && !is_delimiter_only(s));
         }
 
         /**
@@ -1915,7 +1918,8 @@ describe('Property 5: Banner Level from Middle Line Prefix', () => {
             ' ', '_', '-', '(', ')', '[', ']', ':', ';', ',', '.'
         );
         return fc.stringOf(my_char, { minLength: 3, maxLength: 50 })
-            .filter((s) => s.trim().length >= 3);
+            // Only dashes would be a divider, not a heading
+            .filter((s) => s.trim().length >= 3 && !is_delimiter_only(s));
     }
 
     /**

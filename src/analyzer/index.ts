@@ -5014,6 +5014,36 @@ export function merge_symbol_tables(base: SymbolTable, overlay: SymbolTable): Sy
 }
 
 /**
+ * Merge `overlay` into `target` in place, with the entry order and
+ * precedence of merge_symbol_tables. For folding many tables into one
+ * accumulator without copying it at each step. Only pass a `target` that
+ * nothing else holds; `overlay` is read, never changed.
+ */
+export function merge_symbol_tables_into(
+    target: SymbolTable,
+    overlay: SymbolTable
+): void {
+    for (const [my_name, my_symbol] of overlay.programs) {
+        target.programs.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.localMacros) {
+        target.localMacros.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.globalMacros) {
+        target.globalMacros.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.variables) {
+        target.variables.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.scalars) {
+        target.scalars.set(my_name, my_symbol);
+    }
+    for (const [my_name, my_symbol] of overlay.matrices) {
+        target.matrices.set(my_name, my_symbol);
+    }
+}
+
+/**
  * Check if a symbol table is empty.
  */
 function is_empty_symbol_table(table: SymbolTable): boolean {
