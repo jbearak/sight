@@ -652,6 +652,28 @@ the cost of copying it out of the thread, paid off the host. The string
 filter is 841 ms (1a: 901 ms), not the 2× slowdown the budget section
 feared, thanks to 1.0's faster string decoding since the spike.
 
+## Phase 3 so far: sorting
+
+`sort.ts` replaced the comparator sort. The order is the one it gave,
+missing codes still tying among themselves.
+
+- **Codes, then a radix sort.** Each key becomes unsigned 32-bit codes (two
+  arrays where a number needs more) with its direction applied and missing
+  rows last. A stable radix sort, 11 bits a pass, runs from the last key to
+  the first. It is written for Sight, not a port of Raven's `radix.ts`.
+- **Strings and labels are ranked.** A sort reads strings with
+  `strings: "dictionary"` (D1) and collates each distinct value once. Strings
+  the collator calls equal share a rank, so they still tie.
+- **Mostly distinct strings are still compared.** dta-parser gives no
+  dictionary for them, and ranking every value would cost as much as the
+  sort. They are compared only among rows the keys before them leave tied,
+  as is a later key with too many distinct values for ranking to pay. An
+  identifier column therefore takes as long to sort as before.
+- **Still to do.** Sorts stay in step workers and are cancelled with
+  `terminate()`. The cooperative scan worker, the sort-key and mask caches and
+  the filter's per-distinct memo are not built. A filter in the same job as a
+  sort gets the dictionary back as plain strings.
+
 ## Revision history
 
 - Revision 1 (2026-10-30): first draft.
@@ -661,3 +683,4 @@ feared, thanks to 1.0's faster string decoding since the spike.
 - Revision 5 (2026-10-30): fourth review round (above).
 - Revision 6 (2026-10-30): fifth review round and confirmation passes (above); agreed by both reviewers.
 - 2026-10-31: "Phase 1a as built" and "Phase 1b as built" record what shipped.
+- 2026-12-24: "Phase 3 so far" records the rank and radix sort.
