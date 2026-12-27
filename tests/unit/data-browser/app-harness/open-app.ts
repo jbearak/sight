@@ -108,6 +108,7 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
         CompactSelection,
         createElement,
         createRoot,
+        flushSync,
         getCopyBufferContents,
         GridCellKind,
         report_region,
@@ -302,10 +303,12 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
             await wait_until(
                 () => find() !== undefined, `${text} to click`, 20_000
             );
-            react_props(find()!).onClick({
+            // As in a browser, where React renders what a click changed
+            // before the next one: a handler uses the last render's state.
+            flushSync(() => react_props(find()!).onClick({
                 preventDefault: () => undefined,
                 stopPropagation: () => undefined,
-            });
+            }));
             await sleep(2);
         },
         async select(rect) {
