@@ -108,7 +108,7 @@ and later.
 
 ## Features
 
-- **Virtualized grid**: Only visible rows are loaded into memory, so large datasets scroll smoothly
+- **Virtualized grid**: Only visible rows are loaded into memory, so large datasets scroll smoothly. In a dataset with more than 200 variables, only the columns on screen (and a few beside them) are loaded; the rest load as you scroll to them
 - **Column resizing**: Drag column borders to resize; widths are persisted across sessions
 - **Column visibility**: Hide/show columns from the column header context menu
 - **Value labels**: Toggle between raw values, formatted values, and value labels
@@ -277,7 +277,8 @@ worker threads that share the panel's open file:
 
 - A reader thread, started when the dataset opens, reads the rows the grid
   shows. A slow disk or a page of long strLs delays only the grid, not the
-  editor.
+  editor. When you scroll faster than it can read, it reads the rows you
+  stopped on first and skips most of those you passed.
 - Sorting, filtering, the filter editor's histogram, reapplying a saved sort
   or filter when a dataset opens, and **Copy column** each read whole
   columns, in short-lived worker threads, so the editor, the grid and
