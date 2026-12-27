@@ -25,6 +25,7 @@ import type {
     RowReaderWorkerData,
 } from './compute-protocol.js';
 import type { DtaSource, PageRows } from './dta-source.js';
+import type { GridRows } from './page-queue.js';
 import type { CellValue } from './types.js';
 
 /** A cell given by file row and column. */
@@ -47,15 +48,27 @@ export interface PageRead {
     rest: Promise<CellPatch> | null;
 }
 
+/** A grid page was not read, because newer ones took its place. */
+export class PageDroppedError extends Error {
+    constructor() {
+        super('The page was dropped for newer ones');
+        this.name = 'PageDroppedError';
+    }
+}
+
 export interface PageReader {
     /**
      * Cells of columns `[col_start, col_end)` for `rows`, for the grid;
      * with `columns`, of those variables instead, in that order.
+     * With `grid`, the rows of the grid they are for, newer pages may be
+     * read first, or instead (it then rejects with
+     * {@link PageDroppedError}). Without it (a copy) it is always read.
      */
     read_page(
         rows: PageRows,
         col_start: number,
         col_end: number,
+        grid?: GridRows,
         columns?: readonly number[]
     ): Promise<PageRead>;
     /**
@@ -80,6 +93,7 @@ export class InProcessPageReader implements PageReader {
         rows: PageRows,
         col_start: number,
         col_end: number,
+        _grid?: GridRows,
         columns?: readonly number[]
     ): Promise<PageRead> {
         const the_columns = columns
@@ -151,11 +165,12 @@ export class WorkerPageReader implements PageReader {
         rows: PageRows,
         col_start: number,
         col_end: number,
+        grid?: GridRows,
         columns?: readonly number[]
     ): Promise<PageRead> {
         let my_rest: Promise<CellPatch> | null = null;
         const my_reply = await this.request(
-            { kind: 'page', rows, col_start, col_end, columns },
+            { kind: 'page', rows, col_start, col_end, grid, columns },
             my_pending => {
                 my_rest = new Promise<CellPatch>((resolve, reject) => {
                     my_pending.rest = { resolve, reject };
@@ -238,7 +253,9 @@ export class WorkerPageReader implements PageReader {
                 ? null
                 : my_reply.reason === 'changed'
                     ? new FileChangedError('changed')
-                    : new Error(my_reply.message);
+                    : my_reply.reason === 'dropped'
+                        ? new PageDroppedError()
+                        : new Error(my_reply.message);
             if (my_pending.rest) {
                 // The second part of a page.
                 this.pending.delete(my_reply.id);

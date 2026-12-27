@@ -277,7 +277,8 @@ worker threads that share the panel's open file:
 
 - A reader thread, started when the dataset opens, reads the rows the grid
   shows. A slow disk or a page of long strLs delays only the grid, not the
-  editor.
+  editor. When you scroll faster than it can read, it reads the rows you
+  stopped on first and skips most of those you passed.
 - Sorting, filtering, the filter editor's histogram, reapplying a saved sort
   or filter when a dataset opens, and **Copy column** each read whole
   columns, in short-lived worker threads, so the editor, the grid and
