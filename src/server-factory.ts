@@ -17,6 +17,7 @@ import {
     StreamMessageReader,
     StreamMessageWriter,
     WatchKind,
+    type CancellationToken,
     type Disposable,
     type FileSystemWatcher,
 } from 'vscode-languageserver/node';
@@ -50,7 +51,10 @@ import { error_message } from './utils/error-message';
 import { RenameHandler } from './utils/file-rename-handler';
 import { ClientUriSpelling } from './utils/client-uri-spelling';
 import { Logger } from './utils/logger';
-import { is_resolvable_static_call } from './utils/file-path-utils';
+import {
+    create_turn_memo_resolve_fs,
+    is_resolvable_static_call,
+} from './utils/file-path-utils';
 import { DependencyGraph } from './dependency-graph';
 import { URI } from 'vscode-uri';
 import { canonical_fs_path, uri_to_fs_path } from './utils/fs-path';
@@ -343,6 +347,12 @@ export async function create_server(options: ServerOptions): Promise<void> {
 
     // Cancellation tokens for pending callee revalidations
     const pending_revalidations: Map<string, { cancelled: boolean }> = new Map();
+
+    // Revalidations of other files that a document's updates called for, held
+    // until its diagnostics are due. A superseded update leaves its own for
+    // the next one, which compares with the superseded state and would not
+    // find them again.
+    const held_revalidations: Map<string, (() => void)[]> = new Map();
 
     // Track last changed URI for active-document prioritization
     let last_changed_uri: string | undefined = undefined;
@@ -921,6 +931,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         dependency_graph: null,
         rename_handler: null,
         get_document_settings,
+        get_open_text: (uri) => documents.get(uri)?.getText(),
         connection: {
             sendDiagnostics: (params) => connection.sendDiagnostics(params),
             console: { log: (msg) => connection.console.log(msg) },
@@ -1259,6 +1270,21 @@ export async function create_server(options: ServerOptions): Promise<void> {
         configure_workspace_indexing(settings, folder_paths, false);
     }
 
+    /** Keep a revalidation until `uri`'s diagnostics are due. */
+    function hold_revalidation(uri: string, revalidate: () => void): void {
+        const held = held_revalidations.get(uri) ?? [];
+        held.push(revalidate);
+        held_revalidations.set(uri, held);
+    }
+
+    function run_held_revalidations(uri: string): void {
+        const held = held_revalidations.get(uri) ?? [];
+        held_revalidations.delete(uri);
+        for (const my_revalidate of held) {
+            my_revalidate();
+        }
+    }
+
     async function validate_text_document(
         text_document: TextDocument,
         revalidation_depth: number = 0
@@ -1328,7 +1354,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         debounce_manager.schedule_validation(
             snapshot_uri,
             snapshot_version,
-            async () => {
+            async (parsed) => {
                 // Fetch settings inside debounce callback to avoid
                 // delaying the debounce timer start (Req 8.2, 8.3, 8.4)
                 const settings = await get_document_settings(snapshot_uri);
@@ -1405,7 +1431,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
                                     )
                                 );
                                 if (graph_only_callees.size > 0) {
-                                    schedule_callee_revalidation(graph_only_callees, snapshot_uri, settings, revalidation_depth);
+                                    hold_revalidation(snapshot_uri, () =>
+                                        schedule_callee_revalidation(graph_only_callees, snapshot_uri, settings, revalidation_depth));
                                 }
                             }
                         }
@@ -1419,7 +1446,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
                         }
 
                         if (affected_callees.size > 0 || interface_changed) {
-                            schedule_callee_revalidation(affected_callees, snapshot_uri, settings, revalidation_depth);
+                            hold_revalidation(snapshot_uri, () =>
+                                schedule_callee_revalidation(affected_callees, snapshot_uri, settings, revalidation_depth));
                         }
 
                         // When this file's interface changes, revalidate all callers
@@ -1443,7 +1471,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
                                 connection.console.log(`[reverse-deps] Interface changed, forward-call callers for ${snapshot_uri}: ${Array.from(caller_uris).join(', ') || '(none)'}`);
                             }
                             if (caller_uris.size > 0) {
-                                schedule_caller_revalidation(caller_uris, snapshot_uri, settings, revalidation_depth);
+                                hold_revalidation(snapshot_uri, () =>
+                                    schedule_caller_revalidation(caller_uris, snapshot_uri, settings, revalidation_depth));
                             }
 
                             // Revalidate files that depend on this file via backward directives (@lsp-done-by/@lsp-included-by)
@@ -1456,11 +1485,19 @@ export async function create_server(options: ServerOptions): Promise<void> {
                                 if (is_debug) {
                                     connection.console.log(`[reverse-deps] Transitive dependents: ${Array.from(backward_children).join(', ')}`);
                                 }
-                                schedule_caller_revalidation(backward_children, snapshot_uri, settings, revalidation_depth);
+                                hold_revalidation(snapshot_uri, () =>
+                                    schedule_caller_revalidation(backward_children, snapshot_uri, settings, revalidation_depth));
                             }
                         }
                     }
                 }
+
+                // Release waiting requests. The rest waits for its usual time.
+                await parsed();
+                if (!validation_work_is_current()) {
+                    return;
+                }
+                run_held_revalidations(snapshot_uri);
 
                 // --- Diagnostic publication (Req 2.3) ---
                 if (!snapshot_is_current() ||
@@ -1636,6 +1673,12 @@ export async function create_server(options: ServerOptions): Promise<void> {
             forward_scope_resolver.set_dependency_graph(dependency_graph);
 
             scope_resolver.set_forward_scope_resolver(forward_scope_resolver);
+            // One edit resolves the same calls once per linked file, so
+            // look each path up on disk once per event-loop callback.
+            const resolve_fs = create_turn_memo_resolve_fs();
+            dependency_graph.set_resolve_fs(resolve_fs);
+            scope_resolver.set_resolve_fs(resolve_fs);
+            forward_scope_resolver.set_resolve_fs(resolve_fs);
 
             rename_handler = new RenameHandler(
                 (file_path: string) => {
@@ -1829,6 +1872,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         document_settings.delete(e.document.uri);
         document_store.close(e.document.uri);
         debounce_manager.on_close(e.document.uri);
+        run_held_revalidations(e.document.uri);
         workspace_indexer?.clear_buffer_directives(e.document.uri);
         if (diagnostics_provider) {
             diagnostics_provider.on_document_closed(e.document.uri);
@@ -2022,12 +2066,24 @@ export async function create_server(options: ServerOptions): Promise<void> {
     });
     const working_directory_handler = create_get_working_directory_handler(handler_deps);
 
-    connection.onCompletion(completion_handler);
+    const ahead_of_diagnostics = <
+        P extends { textDocument: { uri: string } }, R
+    >(
+        handler: (params: P, token?: CancellationToken) => Promise<R>
+    ) => (params: P, token: CancellationToken): Promise<R> =>
+        debounce_manager.run_request(
+            params.textDocument.uri,
+            () => handler(params, token)
+        );
+
+    connection.onCompletion(ahead_of_diagnostics(completion_handler));
     connection.onCompletionResolve(create_completion_resolve_handler());
-    connection.onHover(hover_handler);
-    connection.onDefinition(definition_handler);
-    connection.onReferences(references_handler);
-    connection.onDocumentSymbol(document_symbol_handler);
+    connection.onHover(ahead_of_diagnostics(hover_handler));
+    connection.onDefinition(ahead_of_diagnostics(definition_handler));
+    connection.onReferences(ahead_of_diagnostics(references_handler));
+    connection.onDocumentSymbol(
+        ahead_of_diagnostics(document_symbol_handler)
+    );
     connection.onWorkspaceSymbol(workspace_symbol_handler);
     connection.onDocumentFormatting(formatting_handler);
     connection.onDocumentRangeFormatting(range_formatting_handler);
