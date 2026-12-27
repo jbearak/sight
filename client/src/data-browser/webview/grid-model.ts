@@ -29,6 +29,18 @@ export type BrowserGridColumn = SizedGridColumn & {
     variable_label?: string;
 };
 
+/**
+ * The width `widths` holds for a variable. Not `widths[name]`: that is a
+ * function for a variable named `constructor`.
+ */
+export function width_of(
+    widths: Partial<Record<string, number>>,
+    name: string
+): number | undefined {
+    return Object.hasOwn(widths, name) ? widths[name] : undefined;
+}
+
+/** A column without a width gets its header's. */
 export function build_grid_columns(
     metadata: MetadataMessage | null,
     column_widths_by_name: Record<string, number>
@@ -41,7 +53,8 @@ export function build_grid_columns(
         id: String(my_index),
         title: my_variable.name,
         width: clamp_column_width(
-            column_widths_by_name[my_variable.name]
+            width_of(column_widths_by_name, my_variable.name)
+            ?? compute_default_column_width(my_variable, [])
         ),
         variable_label: get_variable_header_subtitle(my_variable),
         hasMenu: false,
@@ -144,6 +157,7 @@ export function compute_default_column_width(
     );
 }
 
+/** The widths known so far: those saved, and those of `sampled_width_hints`. */
 export function merge_persisted_and_default_widths(
     metadata: MetadataMessage | null,
     persisted_widths: Record<string, number>,
@@ -156,26 +170,22 @@ export function merge_persisted_and_default_widths(
     const my_merged_widths: Record<string, number> = {};
 
     for (const my_variable of metadata.variables) {
-        const my_persisted_width = persisted_widths[
-            my_variable.name
-        ];
+        const my_persisted_width = width_of(
+            persisted_widths, my_variable.name
+        );
         if (my_persisted_width !== undefined) {
             my_merged_widths[my_variable.name] =
                 clamp_column_width(my_persisted_width);
             continue;
         }
 
-        const my_sampled_width = sampled_width_hints[
-            my_variable.name
-        ];
+        const my_sampled_width = width_of(
+            sampled_width_hints, my_variable.name
+        );
         if (my_sampled_width !== undefined) {
             my_merged_widths[my_variable.name] =
                 clamp_column_width(my_sampled_width);
-            continue;
         }
-
-        my_merged_widths[my_variable.name] =
-            compute_default_column_width(my_variable, []);
     }
 
     return my_merged_widths;
@@ -248,12 +258,16 @@ function label_for(
         : undefined;
 }
 
+/**
+ * Default column widths from the loaded cells. A column has none until
+ * its cells are loaded, strLs still being read included.
+ */
 export function collect_sampled_value_width_hints(
     metadata: MetadataMessage | null,
     pages: Map<number, CellValue[][]>,
     show_labels: boolean,
     show_formats: boolean
-): Record<string, number> {
+): Partial<Record<string, number>> {
     if (!metadata) {
         return {};
     }
@@ -262,6 +276,7 @@ export function collect_sampled_value_width_hints(
     for (const my_variable of metadata.variables) {
         my_samples_by_name.set(my_variable.name, []);
     }
+    const the_unread_names = new Set<string>();
 
     const the_sorted_page_starts = [...pages.keys()].sort(
         (a, b) => a - b
@@ -308,6 +323,7 @@ export function collect_sampled_value_width_hints(
                     continue;
                 }
 
+                if (my_cell.pending) the_unread_names.add(my_variable.name);
                 my_samples.push(
                     get_cell_display_value(
                         my_cell,
@@ -323,11 +339,17 @@ export function collect_sampled_value_width_hints(
         }
     }
 
-    const my_width_hints: Record<string, number> = {};
+    const my_width_hints: Partial<Record<string, number>> = {};
     for (const my_variable of metadata.variables) {
         const my_samples = my_samples_by_name.get(
             my_variable.name
         ) ?? [];
+        if (
+            my_samples.length === 0
+            || the_unread_names.has(my_variable.name)
+        ) {
+            continue;
+        }
         my_width_hints[my_variable.name] =
             compute_default_column_width(
                 my_variable,

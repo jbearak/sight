@@ -26,7 +26,6 @@ import {
     build_grid_columns,
     clamp_column_width,
     collect_sampled_value_width_hints,
-    compute_default_column_width,
     type BrowserGridColumn,
     describe_browser_row_count,
     describe_restore_message,
@@ -34,6 +33,7 @@ import {
     get_cell_display_value,
     get_variable_header_tooltip,
     merge_persisted_and_default_widths,
+    width_of,
 } from './grid-model.js';
 import {
     build_visible_column_map,
@@ -318,6 +318,8 @@ export function App(): ReactElement {
     const [show_formats, set_show_formats] = useState(true);
     const [first_visible_row, set_first_visible_row] = useState(0);
     const [visible_row_count, set_visible_row_count] = useState(0);
+    // Holds no width for a column until it is known: resizing one column
+    // saves them all, and a saved width is never measured again.
     const [column_widths_by_name, set_column_widths_by_name] =
         useState<Record<string, number>>({});
     const [user_resized_columns, set_user_resized_columns] =
@@ -555,24 +557,29 @@ export function App(): ReactElement {
 
             for (const my_variable of metadata.variables) {
                 const my_name = my_variable.name;
+                const my_stored_width = width_of(my_stored_widths, my_name);
+                const my_kept_width = width_of(my_previous, my_name)
+                    ?? my_stored_width;
+                // With another file in the panel, the resized columns are
+                // the last file's until the next render.
                 if (
-                    user_resized_columns.has(my_name)
-                    || my_stored_widths[my_name] !== undefined
+                    my_kept_width !== undefined
+                    && (
+                        user_resized_columns.has(my_name)
+                        || my_stored_width !== undefined
+                    )
                 ) {
-                    my_next[my_name] = clamp_column_width(
-                        my_previous[my_name]
-                        ?? my_stored_widths[my_name]
-                    );
+                    my_next[my_name] = clamp_column_width(my_kept_width);
                     continue;
                 }
 
                 // Until a column's width is known it keeps the one it has,
                 // so that a sort or filter doesn't shrink it.
-                my_next[my_name] = clamp_column_width(
-                    sampled_width_hints[my_name]
-                    ?? my_previous[my_name]
-                    ?? compute_default_column_width(my_variable, [])
-                );
+                const my_width = width_of(sampled_width_hints, my_name)
+                    ?? my_kept_width;
+                if (my_width !== undefined) {
+                    my_next[my_name] = clamp_column_width(my_width);
+                }
             }
 
             return my_next;

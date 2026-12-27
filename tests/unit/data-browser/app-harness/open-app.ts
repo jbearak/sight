@@ -76,6 +76,8 @@ export interface AppHarness {
     scroll_to(position: { row?: number; x_px?: number }): Promise<void>;
     /** Size the grid. */
     resize(size: { width_px?: number; rows?: number }): Promise<void>;
+    /** Drag the border of the column with this name, and let go. */
+    resize_column(name: string, width_px: number): Promise<void>;
     /** Click the toolbar button or popover item with this text. */
     click(text: string): Promise<void>;
     select(rect: Rectangle): Promise<void>;
@@ -286,6 +288,16 @@ export async function open_app(options: AppOptions): Promise<AppHarness> {
                 rows: rows ?? the_grid.size.rows,
             };
             report_region();
+            await sleep(0);
+        },
+        async resize_column(name, width_px) {
+            const my_props = the_grid.props;
+            const my_index = my_props?.columns.findIndex(
+                my_column => my_column.title === name) ?? -1;
+            if (!my_props || my_index < 0) throw new Error(`no ${name}`);
+            flushSync(() => my_props.onColumnResizeEnd(
+                my_props.columns[my_index], width_px, my_index, width_px
+            ));
             await sleep(0);
         },
         async click(text) {

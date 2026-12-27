@@ -23,6 +23,7 @@ import {
     collect_sampled_value_width_hints,
     compute_width_for_text_length,
     text_length_mode,
+    width_of,
 } from './grid-model.js';
 
 /** Columns fetched on each side of those on screen. */
@@ -290,7 +291,7 @@ export function with_text_lengths(
 
 /**
  * Default column widths by variable name. A variable without one is not
- * measured yet, and none of its cells are loaded.
+ * measured yet, and its cells are not loaded or still being read.
  */
 export type WidthHints = Partial<Record<string, number>>;
 
@@ -353,7 +354,7 @@ export function size_unmeasured_columns(
         for (const my_col of the_columns) {
             if (is_measured(my_col)) continue;
             const my_name = metadata.variables[my_col].name;
-            my_hints[my_name] = the_sampled[my_name];
+            my_hints[my_name] = width_of(the_sampled, my_name);
         }
     }
     return my_hints;
