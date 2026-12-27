@@ -70,7 +70,7 @@ class Logger {
      * Only output if verbosity is set to 'debug'.
      */
     debug(message: string): void {
-        if (this.should_log('debug')) {
+        if (this.is_enabled('debug')) {
             this.emit('debug', message);
         }
     }
@@ -80,7 +80,7 @@ class Logger {
      * Output if verbosity is 'debug' or 'info'.
      */
     info(message: string): void {
-        if (this.should_log('info')) {
+        if (this.is_enabled('info')) {
             this.emit('info', message);
         }
     }
@@ -90,7 +90,7 @@ class Logger {
      * Output if verbosity is 'debug', 'info', or 'warn'.
      */
     warn(message: string): void {
-        if (this.should_log('warn')) {
+        if (this.is_enabled('warn')) {
             this.emit('warn', message);
         }
     }
@@ -100,15 +100,16 @@ class Logger {
      * Always output regardless of verbosity.
      */
     error(message: string): void {
-        if (this.should_log('error')) {
+        if (this.is_enabled('error')) {
             this.emit('error', message);
         }
     }
 
     /**
-     * Check if a message at the given level should be logged.
+     * Check if a message at the given level should be logged. Callers
+     * on hot paths ask first, to avoid building an unread message.
      */
-    private should_log(level: LogLevel): boolean {
+    is_enabled(level: LogLevel): boolean {
         const level_order: LogLevel[] = ['debug', 'info', 'warn', 'error'];
         const verbosity_index = level_order.indexOf(this.verbosity);
         const message_index = level_order.indexOf(level);
