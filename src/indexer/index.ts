@@ -35,6 +35,7 @@ import { ContextTracker } from '../context-tracker';
 import { logger } from '../utils/logger';
 import { is_safe_include_name } from '../utils/include-expander';
 import { compute_line_offsets } from '../utils/line-utils';
+import { PackedTokens } from '../utils/packed-tokens';
 import {
     get_workspace_root_for_path,
     resolve_working_directory_directive,
@@ -59,7 +60,13 @@ const INDEX_DEBOUNCE_MS = 200;
 
 export interface IndexedFileData {
     uri: string;
-    tokens: Token[];
+    /**
+     * The text `tokens` came from, when known. Every token value is a
+     * slice of it, so a name it does not contain is in no token.
+     */
+    source?: string;
+    /** From the indexer, unpacked on each read: read it once. */
+    readonly tokens: Token[];
     context_ranges?: ContextRange[];
 }
 
@@ -80,7 +87,7 @@ export class WorkspaceIndexer {
     // `get_related_uris` so parent/child relationships reflect the live
     // editor state rather than the last saved version.
     private buffer_directives_overlay: Map<string, Directive[]> = new Map();
-    private token_index: Map<string, Token[]> = new Map();
+    private token_index: Map<string, PackedTokens> = new Map();
     private context_ranges_index: Map<string, ContextRange[]> = new Map();
     private enabled = true;
     private ado_paths: string[] = [];
@@ -666,7 +673,10 @@ export class WorkspaceIndexer {
             }
 
             // Store tokens, context ranges, and symbols
-            this.token_index.set(file_uri, source_analysis.tokens);
+            this.token_index.set(
+                file_uri,
+                new PackedTokens(content, source_analysis.tokens),
+            );
             this.context_ranges_index.set(file_uri, context_ranges);
             // Recheck membership at commit time: `already_indexed` was sampled
             // before the stat/readFile awaits, so a concurrent index/remove of
@@ -950,18 +960,23 @@ export class WorkspaceIndexer {
     }
 
     /**
-     * Get all indexed files with their tokens.
+     * Get all indexed files with their tokens, as indexed at the time
+     * of the call. Tokens are kept packed, since as objects they took
+     * most of the index's memory, and built when `tokens` is read.
      * Used by ReferencesProvider for workspace-wide search.
      */
     get_indexed_files(): Map<string, IndexedFileData> {
         const indexed_files = new Map<string, IndexedFileData>();
         
         for (const uri of this.symbol_index.keys()) {
-            const tokens = this.token_index.get(uri) || [];
+            const packed_tokens = this.token_index.get(uri);
             const context_ranges = this.context_ranges_index.get(uri);
             indexed_files.set(uri, {
                 uri,
-                tokens,
+                source: packed_tokens?.source,
+                get tokens() {
+                    return packed_tokens?.unpack() ?? [];
+                },
                 context_ranges,
             });
         }
