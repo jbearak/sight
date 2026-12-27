@@ -12,6 +12,7 @@ import {
 } from 'vscode-languageserver';
 import { DocumentState } from '../document-store';
 import { SourcePreservingFormatter, FormatterConfig } from '../formatter';
+import { ContextTracker } from '../context-tracker';
 import { ContextRange, LanguageContext } from '../context-tracker/types';
 import { CommentFormattingConfig, StataLSPConfig, StataNode } from '../types';
 import { CommentProcessor, CommentTransformation } from '../comment-processor/comment-processor';
@@ -23,6 +24,29 @@ import { StataParser } from '../parser';
 import { delimit_text_mode } from '../utils/delimit-directive';
 
 const LEADING_BLANKS_RE = /^[ \t]*/;
+
+/** What the formatter reads of a document: its text, parsed. */
+export type FormatterInput = Pick<
+    DocumentState,
+    'content' | 'line_offsets' | 'tokens' | 'ast' | 'context_ranges'
+>;
+
+/**
+ * Parse `content` as the document store does, without the analysis that
+ * formatting has no use for.
+ */
+export function parse_for_formatting(content: string): FormatterInput {
+    const { tokens, line_offsets } = new StataLexer().tokenize(content);
+    const context_tracker = new ContextTracker();
+    context_tracker.initialize_from_tokens(tokens, content);
+    return {
+        content,
+        line_offsets,
+        tokens,
+        ast: new StataParser().parse(tokens, context_tracker).ast,
+        context_ranges: context_tracker.get_all_context_ranges(),
+    };
+}
 
 /**
  * The `;` that ends an inline embedded statement, with what may follow
@@ -127,7 +151,7 @@ export class CodeFormatter {
      * @returns Array of TextEdit (usually one replacing the whole content)
      */
     format(
-        document: DocumentState,
+        document: FormatterInput,
         options: FormattingOptions,
         config?: StataLSPConfig
     ): TextEdit[] {
@@ -168,7 +192,7 @@ export class CodeFormatter {
      * Returns empty edits on error to avoid code corruption.
      */
     private format_with_ast(
-        document: DocumentState,
+        document: FormatterInput,
         options: FormattingOptions,
         server_config?: StataLSPConfig
     ): TextEdit[] {
@@ -203,7 +227,7 @@ export class CodeFormatter {
      * Format document without embedded language blocks.
      */
     private format_without_embedded_blocks(
-        document: DocumentState,
+        document: FormatterInput,
         options: FormattingOptions,
         server_config?: StataLSPConfig
     ): TextEdit[] {
@@ -245,7 +269,7 @@ export class CodeFormatter {
      * 3. Reinsert preserved embedded blocks into formatted output
      */
     private format_with_embedded_preservation(
-        document: DocumentState,
+        document: FormatterInput,
         options: FormattingOptions,
         context_ranges: ContextRange[],
         server_config?: StataLSPConfig
@@ -737,7 +761,7 @@ export class CodeFormatter {
      * @returns Array of TextEdit
      */
     format_range(
-        document: DocumentState,
+        document: FormatterInput,
         _range: Range,
         options: FormattingOptions,
         config?: StataLSPConfig
@@ -760,7 +784,7 @@ export class CodeFormatter {
      * @returns Array of TextEdit
      */
     format_with_comment_normalization(
-        document: DocumentState,
+        document: FormatterInput,
         options: FormattingOptions,
         comment_config: CommentFormattingConfig
     ): TextEdit[] {
@@ -807,7 +831,7 @@ export class CodeFormatter {
      */
     private apply_comment_normalization(
         formatted_content: string,
-        document: DocumentState,
+        document: FormatterInput,
         comment_config: CommentFormattingConfig
     ): string {
         try {

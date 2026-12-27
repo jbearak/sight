@@ -11,10 +11,16 @@ import {
 } from '../../../client/src/data-browser/dta-source';
 import {
     InProcessPageReader,
+    PageDroppedError,
     WorkerPageReader,
     type PageRead,
 } from '../../../client/src/data-browser/row-reader';
-import type { CellValue } from '../../../client/src/data-browser/types';
+import type {
+    CellValue,
+    MetadataMessage,
+} from '../../../client/src/data-browser/types';
+import { width_hints_from_lengths } from '../../../client/src/data-browser/webview/column-tiles';
+import { collect_sampled_value_width_hints } from '../../../client/src/data-browser/webview/grid-model';
 
 /** A page with its follow-up cells, if any, filled in. */
 async function complete(
@@ -193,6 +199,66 @@ describe('WorkerPageReader', () => {
         }
     });
 
+    it('reads the pages a drag stops on first and drops old ones', async () => {
+        const my_local = new InProcessPageReader(the_source);
+        const my_reader = make_reader();
+        try {
+            // Sent before the thread has loaded, so all of them wait.
+            const the_answers: { start: number; read: PageRead | null }[] = [];
+            const the_waits: Promise<void>[] = [];
+            for (let my_step = 0; my_step < 100; my_step++) {
+                const my_rows = { start: (my_step * 7 % 100) * 20, count: 10 };
+                the_waits.push(my_reader.read_page(my_rows, 0, 5, my_rows).then(
+                    my_read => {
+                        the_answers.push({ start: my_rows.start, read: my_read });
+                    },
+                    my_err => {
+                        expect(my_err).toBeInstanceOf(PageDroppedError);
+                        the_answers.push({ start: my_rows.start, read: null });
+                    }
+                ));
+            }
+            // A copy's rows, asked for last.
+            const my_copy = my_reader.read_page(
+                { start: 1234, count: 300 }, 0, 5
+            );
+            await Promise.all(the_waits);
+            const the_copied = (await my_copy).rows;
+
+            const the_read = the_answers.filter(my_a => my_a.read !== null);
+            // Step 99, the last one, before every step passed.
+            expect(the_read[0].start).toBe((99 * 7 % 100) * 20);
+            expect(the_answers).toHaveLength(100);
+            expect(the_read.length).toBeLessThan(50);
+            for (const my_answer of the_read) {
+                expect(my_answer.read!.rows).toEqual((await my_local.read_page(
+                    { start: my_answer.start, count: 10 }, 0, 5
+                )).rows);
+            }
+            expect(the_copied).toEqual((await my_local.read_page(
+                { start: 1234, count: 300 }, 0, 5
+            )).rows);
+        } finally {
+            await my_reader.dispose();
+        }
+    });
+
+    it('answers every waiting page when it is disposed', async () => {
+        const my_reader = make_reader();
+        const the_waits = Array.from({ length: 60 }, (_, i) => {
+            const my_rows = { start: i * 20, count: 10 };
+            return my_reader.read_page(my_rows, 0, 5, my_rows).then(
+                () => 'read',
+                my_err => (my_err as Error).name
+            );
+        });
+        expect(await my_reader.dispose()).toBe(true);
+        for (const my_answer of await Promise.all(the_waits)) {
+            expect(['read', 'AbortError', 'PageDroppedError'])
+                .toContain(my_answer);
+        }
+    });
+
     it('rejects reads after dispose', async () => {
         const my_reader = make_reader();
         expect(await my_reader.dispose()).toBe(true);
@@ -203,5 +269,96 @@ describe('WorkerPageReader', () => {
             my_error = my_err;
         }
         expect((my_error as Error).name).toBe('AbortError');
+    });
+});
+
+describe('reads for column tiles', () => {
+    /** Labelled bytes, a double, a strN and two strLs, far apart. */
+    const THE_COLUMNS = [2, 3, 400, 450, 495, 499];
+
+    function open_reader(): WorkerPageReader {
+        return new WorkerPageReader({
+            script_path: READER_PATH,
+            fd: the_fd,
+            identity: file_identity(fs.fstatSync(the_fd)),
+        });
+    }
+
+    it('gives the listed columns of a page, strLs after the rest', async () => {
+        const my_reader = open_reader();
+        try {
+            for (const my_rows of [
+                { start: 40, count: 20 },
+                { rows: new Uint32Array([1900, 3, 77]) },
+            ]) {
+                const my_whole = await complete(
+                    await my_reader.read_page(my_rows, 0, the_source.nvar), 0
+                );
+                const my_page = await new InProcessPageReader(the_source)
+                    .read_page(my_rows, 0, 0, undefined, THE_COLUMNS);
+                expect(my_page.rows).toEqual(my_whole.map(my_row =>
+                    THE_COLUMNS.map(my_col => my_row[my_col])));
+            }
+        } finally {
+            await my_reader.dispose();
+        }
+        // A new reader has no strL index yet, so the strLs come later,
+        // by variable, not by place in the page.
+        const my_new_reader = open_reader();
+        try {
+            const my_read = await my_new_reader.read_page(
+                { start: 0, count: 5 }, 0, 0, undefined, THE_COLUMNS
+            );
+            expect(my_read.rows[0].map(my_cell => my_cell.pending ?? false))
+                .toEqual([false, false, false, false, true, true]);
+            expect((await my_read.rest)?.columns).toEqual([495, 499]);
+        } finally {
+            await my_new_reader.dispose();
+        }
+    });
+
+    it('measures the default widths that whole rows give', async () => {
+        const my_reader = open_reader();
+        const the_columns = the_source.column_range();
+        const metadata = {
+            variables: the_source.variables.map(my_v => {
+                const my_table = the_source.value_label_tables
+                    .get(my_v.value_label_name);
+                return {
+                    ...my_v,
+                    has_value_labels: my_table !== undefined,
+                    value_labels: my_table && Object.fromEntries(my_table),
+                };
+            }),
+        } as unknown as MetadataMessage;
+        try {
+            for (const my_rows of [
+                { start: 0, count: 24 },
+                { start: 1990, count: 24 },
+                { rows: Uint32Array.from({ length: 24 }, (_, i) => i * 71) },
+            ]) {
+                const my_page = await complete(
+                    await my_reader.read_page(my_rows, 0, the_source.nvar), 0
+                );
+                const my_lengths = await my_reader.read_text_lengths(
+                    my_rows, the_columns
+                );
+                expect(await new InProcessPageReader(the_source)
+                    .read_text_lengths(my_rows, the_columns))
+                    .toEqual(my_lengths);
+                for (const show_labels of [false, true]) {
+                    for (const show_formats of [false, true]) {
+                        expect(width_hints_from_lengths(
+                            metadata, my_lengths, show_labels, show_formats
+                        )).toEqual(collect_sampled_value_width_hints(
+                            metadata, new Map([[0, my_page]]),
+                            show_labels, show_formats
+                        ));
+                    }
+                }
+            }
+        } finally {
+            await my_reader.dispose();
+        }
     });
 });
