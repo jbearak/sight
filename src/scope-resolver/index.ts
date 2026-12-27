@@ -40,7 +40,11 @@ import {
 } from '../types';
 import { Range } from 'vscode-languageserver-textdocument';
 import { DirectiveParser } from '../directive-parser';
-import { create_empty_symbol_table, merge_symbol_tables } from '../analyzer';
+import {
+    create_empty_symbol_table,
+    merge_symbol_tables,
+    merge_symbol_tables_into,
+} from '../analyzer';
 import { analyze_source, prepare_forward_calls } from '../source-analysis';
 import { logger } from '../utils/logger';
 import { error_message } from '../utils/error-message';
@@ -230,9 +234,9 @@ export class ScopeResolver {
     // entries written by parse_file (root-file parses, which register via
     // resolve()/commit instead). Lets cache HITS upgrade an
     // 'explicit'-registered entry to effective registration when first read
-    // by an 'auto'-mode resolution. Directive-less auto-mode hits re-sync
-    // idempotently because registration is global per URI, not per
-    // file_cache entry — see upgrade_registration_on_cache_hit.
+    // by an 'auto'-mode resolution. Directive-less auto-mode hits check
+    // auto_registered_versions instead, because registration is global per
+    // URI, not per file_cache entry — see upgrade_registration_on_cache_hit.
     private file_cache: BoundedLruMap<string, FileCacheEntry>;
     private scope_cache: BoundedLruMap<string, ScopeCacheEntry>;
     // Secondary index: uri -> Set<cache_keys> for O(1) scope cache invalidation by URI
@@ -243,11 +247,21 @@ export class ScopeResolver {
     private reverse_deps: ReverseDependencyIndex;
     // Track backward directive dependencies: parent_uri → set of child_uris that depend on it via @lsp-done-by/@lsp-included-by
     private backward_directive_children: Map<string, Set<string>>;
+    // Directive-less children whose edges above already match their graph
+    // parents: child_uri → the graph version they were registered at. Every
+    // other write to a child's edges drops its entry, so a matching version
+    // means registering again would change nothing.
+    private auto_registered_versions: Map<string, number> = new Map();
+    // child_uri → position of its latest registration, counting those the
+    // map above skipped. Revalidation visits children in this order and
+    // stops at a cap, so the order decides which files are refreshed.
+    private backward_registration_order: Map<string, number> = new Map();
+    private backward_registration_count = 0;
     private content_provider: ContentProvider;
     private workspace_roots: string[] = [];
     private dependency_graph?: import('../dependency-graph').DependencyGraph;
-    // Injected filesystem for resolve_path_rich (for tests only).
-    // When undefined, resolve_path_rich uses the real Node fs.
+    // Injected filesystem for path resolution (a caching one, or a
+    // test's). When undefined, the real Node fs is used.
     private resolve_fs?: RichResolveFs;
 
     constructor(
@@ -341,11 +355,13 @@ export class ScopeResolver {
         this.workspace_roots = workspace_roots.map(
             r => canonical_fs_path(path.resolve(r)),
         );
+        // Parent paths are matched against the roots when registered.
+        this.auto_registered_versions.clear();
     }
 
     /**
      * Inject a filesystem implementation for `resolve_path_rich`.
-     * For testing only — production code leaves this undefined so
+     * The server and CLI pass one that remembers answers; without one,
      * `resolve_path_rich` uses the real Node `fs`.
      */
     set_resolve_fs(injected_fs: RichResolveFs): void {
@@ -365,6 +381,8 @@ export class ScopeResolver {
      */
     set_dependency_graph(graph: import('../dependency-graph').DependencyGraph): void {
         this.dependency_graph = graph;
+        // Versions of the previous graph say nothing about this one.
+        this.auto_registered_versions.clear();
     }
 
     /**
@@ -561,16 +579,22 @@ export class ScopeResolver {
     }
 
     /**
-     * Log a message through the logger interface or Logger singleton.
+     * Log debug detail through the logger interface or Logger singleton.
+     * One edit can reach this thousands of times, so the message is a
+     * callback: it is built only if something will read it.
      */
-    private log(message: string): void {
+    private log(message: () => string): void {
         if (this.logger) {
-            this.logger.log(message);
+            if (this.logger.log_enabled?.() ?? true) {
+                this.logger.log(message());
+            }
             return;
         }
 
         // Default: use Logger singleton for production, or console.debug for CLI/tests
-        logger.debug(message);
+        if (logger.is_enabled('debug')) {
+            logger.debug(message());
+        }
     }
 
     /**
@@ -1078,12 +1102,12 @@ export class ScopeResolver {
         const cached_entry = this.scope_cache.get(cache_key);
         if (cached_entry) {
             this.cache_metrics.scope.hits++;
-            this.log(`[resolve] Cache HIT for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
+            this.log(() => `[resolve] Cache HIT for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
             return cached_entry.resolved_scope;
         }
 
         this.cache_metrics.scope.misses++;
-        this.log(`[resolve] Cache MISS for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
+        this.log(() => `[resolve] Cache MISS for ${file_uri} (key prefix: ${cache_key.substring(0, 50)}...)`);
 
         const visited = new Set<string>();
         const the_chain: ScopeChainEntry[] = [];
@@ -1537,12 +1561,9 @@ export class ScopeResolver {
         // Derive pre-site subset + its merged symbol table for scope resolution.
         const the_pre_site_sites = forward_result.call_sites
             .filter(my_site => my_site.call_line < call_site_line);
-        let my_pre_site_symbols = create_empty_symbol_table();
+        const my_pre_site_symbols = create_empty_symbol_table();
         for (const my_site of the_pre_site_sites) {
-            my_pre_site_symbols = merge_symbol_tables(
-                my_pre_site_symbols,
-                my_site.symbols
-            );
+            merge_symbol_tables_into(my_pre_site_symbols, my_site.symbols);
         }
 
         // A missing do/run/include target in the parent is the parent's
@@ -2654,7 +2675,7 @@ export class ScopeResolver {
 
         // Cache-first mode: return cached entry without disk access if available
         if (options?.skip_disk_if_cached && cached) {
-            this.log(`[get_parsed_file] file_cache HIT for ${cache_key} (skip_disk_if_cached)`);
+            this.log(() => `[get_parsed_file] file_cache HIT for ${cache_key} (skip_disk_if_cached)`);
             this.cache_metrics.file.hits++;
             this.file_cache.touch(cache_key);
             if (!options?.skip_backward_registration) {
@@ -2680,7 +2701,7 @@ export class ScopeResolver {
                 cached.mtimeMs !== undefined && cached.mtimeMs === mtimeMs &&
                 cached.size !== undefined && cached.size === size) {
                 this.cache_metrics.file.hits++;
-                this.log(`[get_parsed_file] File cache HIT for ${uri} (mtime match, skipped read)`);
+                this.log(() => `[get_parsed_file] File cache HIT for ${uri} (mtime match, skipped read)`);
                 this.file_cache.touch(cache_key);
                 if (!options?.skip_backward_registration) {
                     this.upgrade_registration_on_cache_hit(
@@ -2717,7 +2738,7 @@ export class ScopeResolver {
                             fallback_cached.mtimeMs !== undefined && fallback_cached.mtimeMs === fallback_mtimeMs &&
                             fallback_cached.size !== undefined && fallback_cached.size === fallback_size) {
                             this.cache_metrics.file.hits++;
-                            this.log(`[get_parsed_file] File cache HIT for ${fallback_uri} (mtime match, skipped read)`);
+                            this.log(() => `[get_parsed_file] File cache HIT for ${fallback_uri} (mtime match, skipped read)`);
                             this.file_cache.touch(fallback_cache_key);
                             if (!options?.skip_backward_registration) {
                                 this.upgrade_registration_on_cache_hit(
@@ -2758,7 +2779,7 @@ export class ScopeResolver {
 
         if (actual_cached && actual_cached.content_hash === disk_hash) {
             this.cache_metrics.file.hits++;
-            this.log(`[get_parsed_file] File cache HIT for ${actual_uri} (hash match)`);
+            this.log(() => `[get_parsed_file] File cache HIT for ${actual_uri} (hash match)`);
             this.file_cache.touch(actual_cache_key);
             if (!options?.skip_backward_registration) {
                 this.upgrade_registration_on_cache_hit(
@@ -2772,14 +2793,14 @@ export class ScopeResolver {
                 actual_cached, content, disk_hash
             );
         } else if (actual_cached) {
-            this.log(`[get_parsed_file] File cache STALE for ${actual_uri} (cached hash=${actual_cached.content_hash}, disk hash=${disk_hash})`);
+            this.log(() => `[get_parsed_file] File cache STALE for ${actual_uri} (cached hash=${actual_cached.content_hash}, disk hash=${disk_hash})`);
             // New content observed without an invalidation event having
             // reached us: purge memo entries that embedded the previous
             // content (same rationale as the parse_file hash-change purge).
             this.forward_scope_resolver
                 ?.invalidate_forward_closure_for_uri?.(actual_uri);
         } else {
-            this.log(`[get_parsed_file] File cache MISS for ${actual_uri} (no entry)`);
+            this.log(() => `[get_parsed_file] File cache MISS for ${actual_uri} (no entry)`);
         }
 
         // 4. Parse and cache
@@ -3265,7 +3286,7 @@ export class ScopeResolver {
      *   registrations) via sync_backward_directive_dependencies.
      */
     invalidate_file_cache(uri: string, options?: { preserve_forward_call_relationships?: boolean; preserve_backward_directive_dependencies?: boolean }): void {
-        this.log(`[invalidate_file_cache] Invalidating file cache for ${uri}`);
+        this.log(() => `[invalidate_file_cache] Invalidating file cache for ${uri}`);
         // Keep the forward-closure memo in lockstep with scope_cache (#234).
         this.forward_scope_resolver?.invalidate_forward_closure_for_uri?.(uri);
         // Delete all file cache entries that start with this URI
@@ -3273,7 +3294,7 @@ export class ScopeResolver {
         let num_deleted = 0;
         for (const key of this.file_cache.keys()) {
             if (key === uri || key.startsWith(uri + '|')) {
-                this.log(`[invalidate_file_cache] Deleted cache key: ${key}`);
+                this.log(() => `[invalidate_file_cache] Deleted cache key: ${key}`);
                 this.file_cache.delete(key);
                 num_deleted++;
             }
@@ -3301,7 +3322,7 @@ export class ScopeResolver {
         // Also invalidate scope caches for all callers (forward call dependencies)
         // When a callee file changes, all files that call it need their scope cache invalidated
         const caller_set = this.reverse_deps.callee_to_callers.get(uri);
-        this.log(`[invalidate_file_cache] Invalidate callers for ${uri}. Caller set size: ${caller_set ? caller_set.size : 0}`);
+        this.log(() => `[invalidate_file_cache] Invalidate callers for ${uri}. Caller set size: ${caller_set ? caller_set.size : 0}`);
         if (caller_set) {
             for (const my_caller_uri of caller_set) {
                 // Use O(1) lookup via secondary index instead of O(N) scan
@@ -3545,7 +3566,7 @@ export class ScopeResolver {
 
         // Process added callees
         for (const [my_callee_uri, edges] of diff.added) {
-            this.log(`[update_reverse_dependencies] Added callee ${my_callee_uri} for caller ${caller_uri}`);
+            this.log(() => `[update_reverse_dependencies] Added callee ${my_callee_uri} for caller ${caller_uri}`);
             affected_callees.add(my_callee_uri);
             // Add to caller_to_callees
             let callee_map = this.reverse_deps.caller_to_callees.get(caller_uri);
@@ -3625,6 +3646,10 @@ export class ScopeResolver {
         this.reverse_deps.interface_hashes.clear();
         this.reverse_deps.last_forward_calls.clear();
         this.backward_directive_children.clear();
+        // The graph restarts at version 0 alongside this reset, so an old
+        // version could otherwise match a new one.
+        this.auto_registered_versions.clear();
+        this.backward_registration_order.clear();
     }
 
     /**
@@ -3846,11 +3871,15 @@ export class ScopeResolver {
      * add edges. Explicit-mode hits never downgrade: for them hit paths
      * stay side-effect-free, as before.
      *
-     * Directive-less auto-mode hits always re-sync idempotently. The
+     * Directive-less auto-mode hits cannot trust the entry's stamp. The
      * file_cache may hold multiple entries for the same URI (different
      * inherited working directories), while backward registration is one
      * global map per URI; another cache-key variant can replace that map
      * without changing this entry's stamp or the DependencyGraph version.
+     * They consult auto_registered_versions instead, which is per URI and
+     * is dropped by every other write to the URI's edges. Without it, a
+     * setup file included by N scripts re-resolves N parent paths on each
+     * of the N hits per resolution.
      *
      * Entries whose cached content has explicit directives can still use
      * the stamp: effective registration is graph-independent for them
@@ -3903,10 +3932,29 @@ export class ScopeResolver {
             cached.registered_backward_mode === 'auto') {
             return;
         }
-        this.apply_backward_directive_registration(uri, cached.directives, {
-            backward_dependencies: 'auto',
-        }, cached.is_standalone);
+        // A standalone file registers no parents, whatever the graph says.
+        const follows_graph =
+            cached.directives.length === 0 && !cached.is_standalone;
+        const graph_version = this.dependency_graph?.get_version() ?? 0;
+        if (follows_graph &&
+            this.auto_registered_versions.get(uri) === graph_version) {
+            this.record_backward_registration(uri);
+        } else {
+            this.apply_backward_directive_registration(uri, cached.directives, {
+                backward_dependencies: 'auto',
+            }, cached.is_standalone);
+            if (follows_graph) {
+                this.auto_registered_versions.set(uri, graph_version);
+            }
+        }
         cached.registered_backward_mode = 'auto';
+    }
+
+    /** Move a child to the end of its parents' revalidation order. */
+    private record_backward_registration(child_uri: string): void {
+        this.backward_registration_order.set(
+            child_uri, ++this.backward_registration_count
+        );
     }
 
     /**
@@ -3995,7 +4043,9 @@ export class ScopeResolver {
             this.backward_directive_children.set(parent_uri, children);
         }
         children.add(child_uri);
-        this.log(`[backward-deps] Registered: ${child_uri} depends on ${parent_uri}`);
+        this.auto_registered_versions.delete(child_uri);
+        this.record_backward_registration(child_uri);
+        this.log(() => `[backward-deps] Registered: ${child_uri} depends on ${parent_uri}`);
     }
 
     /**
@@ -4004,6 +4054,8 @@ export class ScopeResolver {
      * @param child_uri - The URI of the child file
      */
     clear_backward_directive_dependencies(child_uri: string): void {
+        this.auto_registered_versions.delete(child_uri);
+        this.backward_registration_order.delete(child_uri);
         // Remove this child from all parent entries
         for (const [parent_uri, children] of this.backward_directive_children) {
             if (children.has(child_uri)) {
@@ -4049,7 +4101,12 @@ export class ScopeResolver {
                 const direct_children = this.backward_directive_children.get(current);
 
                 if (direct_children) {
-                    for (const my_child of direct_children) {
+                    const the_ordered_children = [...direct_children].sort(
+                        (a, b) =>
+                            (this.backward_registration_order.get(a) ?? 0) -
+                            (this.backward_registration_order.get(b) ?? 0)
+                    );
+                    for (const my_child of the_ordered_children) {
                         if (!visited.has(my_child)) {
                             visited.add(my_child);
                             result.add(my_child);
@@ -4122,7 +4179,7 @@ export class ScopeResolver {
             // Collect for last_forward_calls (avoids second resolve_callee_uri call)
             the_stored.push({ call: my_call, resolved_uri: my_callee_uri });
 
-            this.log(`[forward-call-cache] Registered: ${caller_uri} calls ${my_callee_uri}`);
+            this.log(() => `[forward-call-cache] Registered: ${caller_uri} calls ${my_callee_uri}`);
         }
 
         // Store in caller_to_callees map (spec 5.1)

@@ -16,6 +16,8 @@ export const SUBTITLE_EXTRA_LINE_ALLOWANCE_PX = 10;
 const TITLE_CHAR_WIDTH_PX = 7;
 const SUBTITLE_CHAR_WIDTH_PX = 6;
 const CONTENT_CHAR_WIDTH_PX = 7;
+/** Cells per variable whose text sets the default column width. */
+const MAX_WIDTH_SAMPLES = 24;
 const NUMERIC_TYPE_PATTERN =
     /^(byte|int|long|float|double)$/;
 const DATE_LIKE_PATTERN =
@@ -95,14 +97,35 @@ export function compute_sampled_value_width_px(
         );
     }
 
-    const my_adjusted_width = apply_type_width_adjustment(
-        variable,
-        my_longest_width
-    );
+    return compute_content_column_width_px(variable, my_longest_width);
+}
 
+function compute_content_column_width_px(
+    variable: VariableDescription,
+    content_width_px: number
+): number {
     return clamp_column_width(
-        my_adjusted_width
+        apply_type_width_adjustment(variable, content_width_px)
         + HEADER_HORIZONTAL_PADDING_PX
+    );
+}
+
+/**
+ * `compute_default_column_width` for samples whose longest text has
+ * `text_length` characters.
+ */
+export function compute_width_for_text_length(
+    variable: VariableDescription,
+    text_length: number
+): number {
+    return clamp_column_width(
+        Math.max(
+            compute_header_width_px(variable),
+            compute_content_column_width_px(
+                variable,
+                text_length * CONTENT_CHAR_WIDTH_PX
+            )
+        )
     );
 }
 
@@ -124,7 +147,7 @@ export function compute_default_column_width(
 export function merge_persisted_and_default_widths(
     metadata: MetadataMessage | null,
     persisted_widths: Record<string, number>,
-    sampled_width_hints: Record<string, number>
+    sampled_width_hints: Partial<Record<string, number>>
 ): Record<string, number> {
     if (!metadata) {
         return {};
@@ -204,6 +227,14 @@ export function get_cell_display_value(
     return cell.truncated ? `${my_text}…` : my_text;
 }
 
+/** Which list of `TextLengthsMessage.lengths` holds a display's lengths. */
+export function text_length_mode(
+    show_labels: boolean,
+    show_formats: boolean
+): number {
+    return (show_labels ? 2 : 0) + (show_formats ? 1 : 0);
+}
+
 function label_for(
     cell: CellValue,
     value_labels: Record<string, string> | undefined
@@ -236,13 +267,25 @@ export function collect_sampled_value_width_hints(
         (a, b) => a - b
     );
 
+    // This runs again for every page that arrives, so stop once every
+    // variable has its samples instead of walking all rows loaded so
+    // far. Missing and empty cells are samples too, so the first rows
+    // are enough whatever the data hold.
+    let unfilled_count = my_samples_by_name.size;
+
     for (const my_page_start of the_sorted_page_starts) {
+        if (unfilled_count === 0) {
+            break;
+        }
         const my_page = pages.get(my_page_start);
         if (!my_page) {
             continue;
         }
 
         for (const my_row of my_page) {
+            if (unfilled_count === 0) {
+                break;
+            }
             for (
                 let my_col_index = 0;
                 my_col_index < metadata.variables.length;
@@ -258,7 +301,10 @@ export function collect_sampled_value_width_hints(
                 const my_samples = my_samples_by_name.get(
                     my_variable.name
                 );
-                if (!my_samples || my_samples.length >= 24) {
+                if (
+                    !my_samples
+                    || my_samples.length >= MAX_WIDTH_SAMPLES
+                ) {
                     continue;
                 }
 
@@ -270,6 +316,9 @@ export function collect_sampled_value_width_hints(
                         my_variable.value_labels
                     )
                 );
+                if (my_samples.length === MAX_WIDTH_SAMPLES) {
+                    unfilled_count--;
+                }
             }
         }
     }

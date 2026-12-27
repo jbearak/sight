@@ -1608,13 +1608,19 @@ export class ReferencesProvider {
                 if (uri === document.uri) continue;
                 if (restrict_to_related && !the_related.has(uri)) continue;
 
-                const matches = this.scan_tokens_for_references(
-                    file_data.tokens,
-                    uri,
-                    search_context,
-                    file_data.context_ranges,
-                    cancellation_token
-                );
+                // A token's name is part of its value, and its value is a
+                // slice of the source: no name in the source, no match.
+                const may_match =
+                    file_data.source?.includes(symbol_name) ?? true;
+                const matches = may_match
+                    ? this.scan_tokens_for_references(
+                        file_data.tokens,
+                        uri,
+                        search_context,
+                        file_data.context_ranges,
+                        cancellation_token
+                    )
+                    : [];
                 const range = the_related.get(uri);
                 for (const my_match of matches) {
                     if (range && !line_within_scan_range(my_match.range.start.line, range)) {

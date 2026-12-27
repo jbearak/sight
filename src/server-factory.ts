@@ -17,8 +17,10 @@ import {
     StreamMessageReader,
     StreamMessageWriter,
     WatchKind,
+    type CancellationToken,
     type Disposable,
     type FileSystemWatcher,
+    type PublishDiagnosticsParams,
 } from 'vscode-languageserver/node';
 
 import { TextDocument } from 'vscode-languageserver-textdocument';
@@ -50,7 +52,10 @@ import { error_message } from './utils/error-message';
 import { RenameHandler } from './utils/file-rename-handler';
 import { ClientUriSpelling } from './utils/client-uri-spelling';
 import { Logger } from './utils/logger';
-import { is_resolvable_static_call } from './utils/file-path-utils';
+import {
+    create_turn_memo_resolve_fs,
+    is_resolvable_static_call,
+} from './utils/file-path-utils';
 import { DependencyGraph } from './dependency-graph';
 import { URI } from 'vscode-uri';
 import { canonical_fs_path, uri_to_fs_path } from './utils/fs-path';
@@ -344,6 +349,12 @@ export async function create_server(options: ServerOptions): Promise<void> {
     // Cancellation tokens for pending callee revalidations
     const pending_revalidations: Map<string, { cancelled: boolean }> = new Map();
 
+    // Revalidations of other files that a document's updates called for, held
+    // until its diagnostics are due. A superseded update leaves its own for
+    // the next one, which compares with the superseded state and would not
+    // find them again.
+    const held_revalidations: Map<string, (() => void)[]> = new Map();
+
     // Track last changed URI for active-document prioritization
     let last_changed_uri: string | undefined = undefined;
 
@@ -359,6 +370,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
     // Configuration settings
     let global_settings: StataLSPConfig = DEFAULT_SETTINGS;
     const document_settings: Map<string, Thenable<StataLSPConfig>> = new Map();
+    // Keys of `document_settings` whose resolved settings turn `debug` on.
+    const debug_scopes: Set<string> = new Set();
 
     // Shared project config loaded from sight.toml.
     let project_file_config: DeepPartial<StataLSPConfig> | undefined = undefined;
@@ -414,6 +427,17 @@ export async function create_server(options: ServerOptions): Promise<void> {
     const log_config_warning = (message: string): void => {
         connection.console.log(`Configuration warning: ${message}`);
     };
+
+    /**
+     * Publish diagnostics. When the client has gone, the write rejects,
+     * which would crash the server if nothing handled it. That closes the
+     * connection, and later calls throw instead.
+     */
+    function send_diagnostics(params: PublishDiagnosticsParams): void {
+        (async () => connection.sendDiagnostics(params))().catch(() => {
+            console.error('Sending diagnostics failed');
+        });
+    }
 
     function diagnostics_publish_allowed(uri: string): boolean {
         return editor_diagnostic_uris?.has(uri) ?? true;
@@ -657,6 +681,28 @@ export async function create_server(options: ServerOptions): Promise<void> {
     }
 
     /**
+     * Whether shared components should log their debug detail now. They
+     * serve every document at once, so any scope in use that turns
+     * `debug` on (a folder can do so on its own) turns it on for all.
+     */
+    function debug_logging_enabled(): boolean {
+        return server_capabilities.has_configuration_capability
+            ? debug_scopes.size > 0
+            : global_settings.debug === true;
+    }
+
+    /** Drop one scope's cached settings, or by default every scope's. */
+    function drop_document_settings(resource?: string): void {
+        if (resource === undefined) {
+            document_settings.clear();
+            debug_scopes.clear();
+        } else {
+            document_settings.delete(resource);
+            debug_scopes.delete(resource);
+        }
+    }
+
+    /**
      * Get document-specific settings or fall back to global settings.
      */
     function get_document_settings(resource: string): Promise<StataLSPConfig> {
@@ -698,6 +744,16 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 return build_non_capability_settings();
             });
             document_settings.set(resource, result);
+            // Subscribed before any caller, so the first log a caller
+            // causes already sees the new value. A result that a config
+            // change or a close has replaced meanwhile does not count.
+            const my_result = result;
+            void my_result.then((settings) => {
+                if (settings.debug === true &&
+                    document_settings.get(resource) === my_result) {
+                    debug_scopes.add(resource);
+                }
+            }, () => { /* The caller sees the rejection. */ });
         }
         return result as Promise<StataLSPConfig>;
     }
@@ -921,8 +977,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
         dependency_graph: null,
         rename_handler: null,
         get_document_settings,
+        get_open_text: (uri) => documents.get(uri)?.getText(),
         connection: {
-            sendDiagnostics: (params) => connection.sendDiagnostics(params),
+            sendDiagnostics: send_diagnostics,
             console: { log: (msg) => connection.console.log(msg) },
         },
     };
@@ -1126,7 +1183,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
             return;
         }
 
-        document_settings.clear();
+        drop_document_settings();
 
         if (!server_capabilities.has_configuration_capability) {
             global_settings = build_non_capability_settings();
@@ -1191,7 +1248,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
     ): Promise<void> {
         // --- Teardown stale state ---
         reset_workspace_indexing_state();
-        document_settings.clear();
+        drop_document_settings();
 
         // --- Update workspace roots ---
         if (folder_paths.length > 0) {
@@ -1257,6 +1314,21 @@ export async function create_server(options: ServerOptions): Promise<void> {
 
         // --- Scan workspace or mark complete ---
         configure_workspace_indexing(settings, folder_paths, false);
+    }
+
+    /** Keep a revalidation until `uri`'s diagnostics are due. */
+    function hold_revalidation(uri: string, revalidate: () => void): void {
+        const held = held_revalidations.get(uri) ?? [];
+        held.push(revalidate);
+        held_revalidations.set(uri, held);
+    }
+
+    function run_held_revalidations(uri: string): void {
+        const held = held_revalidations.get(uri) ?? [];
+        held_revalidations.delete(uri);
+        for (const my_revalidate of held) {
+            my_revalidate();
+        }
     }
 
     async function validate_text_document(
@@ -1328,7 +1400,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         debounce_manager.schedule_validation(
             snapshot_uri,
             snapshot_version,
-            async () => {
+            async (parsed) => {
                 // Fetch settings inside debounce callback to avoid
                 // delaying the debounce timer start (Req 8.2, 8.3, 8.4)
                 const settings = await get_document_settings(snapshot_uri);
@@ -1405,7 +1477,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
                                     )
                                 );
                                 if (graph_only_callees.size > 0) {
-                                    schedule_callee_revalidation(graph_only_callees, snapshot_uri, settings, revalidation_depth);
+                                    hold_revalidation(snapshot_uri, () =>
+                                        schedule_callee_revalidation(graph_only_callees, snapshot_uri, settings, revalidation_depth));
                                 }
                             }
                         }
@@ -1419,7 +1492,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
                         }
 
                         if (affected_callees.size > 0 || interface_changed) {
-                            schedule_callee_revalidation(affected_callees, snapshot_uri, settings, revalidation_depth);
+                            hold_revalidation(snapshot_uri, () =>
+                                schedule_callee_revalidation(affected_callees, snapshot_uri, settings, revalidation_depth));
                         }
 
                         // When this file's interface changes, revalidate all callers
@@ -1443,7 +1517,8 @@ export async function create_server(options: ServerOptions): Promise<void> {
                                 connection.console.log(`[reverse-deps] Interface changed, forward-call callers for ${snapshot_uri}: ${Array.from(caller_uris).join(', ') || '(none)'}`);
                             }
                             if (caller_uris.size > 0) {
-                                schedule_caller_revalidation(caller_uris, snapshot_uri, settings, revalidation_depth);
+                                hold_revalidation(snapshot_uri, () =>
+                                    schedule_caller_revalidation(caller_uris, snapshot_uri, settings, revalidation_depth));
                             }
 
                             // Revalidate files that depend on this file via backward directives (@lsp-done-by/@lsp-included-by)
@@ -1456,11 +1531,19 @@ export async function create_server(options: ServerOptions): Promise<void> {
                                 if (is_debug) {
                                     connection.console.log(`[reverse-deps] Transitive dependents: ${Array.from(backward_children).join(', ')}`);
                                 }
-                                schedule_caller_revalidation(backward_children, snapshot_uri, settings, revalidation_depth);
+                                hold_revalidation(snapshot_uri, () =>
+                                    schedule_caller_revalidation(backward_children, snapshot_uri, settings, revalidation_depth));
                             }
                         }
                     }
                 }
+
+                // Release waiting requests. The rest waits for its usual time.
+                await parsed();
+                if (!validation_work_is_current()) {
+                    return;
+                }
+                run_held_revalidations(snapshot_uri);
 
                 // --- Diagnostic publication (Req 2.3) ---
                 if (!snapshot_is_current() ||
@@ -1470,7 +1553,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 const document_state = document_store.get(snapshot_uri);
 
                 if (!document_state) {
-                    connection.sendDiagnostics({ uri: snapshot_uri, diagnostics: [] });
+                    send_diagnostics({ uri: snapshot_uri, diagnostics: [] });
                     return;
                 }
 
@@ -1498,10 +1581,10 @@ export async function create_server(options: ServerOptions): Promise<void> {
                     }
                 } else {
                     if (!settings.diagnostics.enabled) {
-                        connection.sendDiagnostics({ uri: snapshot_uri, diagnostics: [] });
+                        send_diagnostics({ uri: snapshot_uri, diagnostics: [] });
                         return;
                     }
-                    connection.sendDiagnostics({
+                    send_diagnostics({
                         uri: snapshot_uri,
                         diagnostics: document_state.diagnostics
                     });
@@ -1563,7 +1646,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
             }
 
             // Initialize providers
-            diagnostics_provider = new DiagnosticsProvider(connection, debounce_manager);
+            diagnostics_provider = new DiagnosticsProvider(
+                { sendDiagnostics: send_diagnostics }, debounce_manager
+            );
             completion_provider = new CompletionProvider(
                 command_database,
                 { snippet_support: server_capabilities.has_snippet_support },
@@ -1579,6 +1664,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
             scope_resolver = new ScopeResolver({
                 log: (msg) => connection.console.log(msg),
                 warn: (msg) => connection.console.warn(msg),
+                log_enabled: debug_logging_enabled,
             }, {
                 read_file: async (uri: string) => {
                     // Prefer TextDocuments buffer for open files (Req 11.1)
@@ -1636,6 +1722,12 @@ export async function create_server(options: ServerOptions): Promise<void> {
             forward_scope_resolver.set_dependency_graph(dependency_graph);
 
             scope_resolver.set_forward_scope_resolver(forward_scope_resolver);
+            // One edit resolves the same calls once per linked file, so
+            // look each path up on disk once per event-loop callback.
+            const resolve_fs = create_turn_memo_resolve_fs();
+            dependency_graph.set_resolve_fs(resolve_fs);
+            scope_resolver.set_resolve_fs(resolve_fs);
+            forward_scope_resolver.set_resolve_fs(resolve_fs);
 
             rename_handler = new RenameHandler(
                 (file_path: string) => {
@@ -1649,7 +1741,9 @@ export async function create_server(options: ServerOptions): Promise<void> {
                     }
                 },
                 (message: string) => {
-                    connection.console.log(message);
+                    if (debug_logging_enabled()) {
+                        connection.console.log(message);
+                    }
                 },
                 scope_resolver || undefined
             );
@@ -1788,7 +1882,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
         // bumps so it correctly supersedes an in-flight async resolution.
         const my_seq = ++config_change_seq;
         if (server_capabilities.has_configuration_capability) {
-            document_settings.clear();
+            drop_document_settings();
             void get_document_settings('').then((settings) => {
                 if (my_seq !== config_change_seq) {
                     // Superseded by a newer config event; let that one win.
@@ -1826,9 +1920,10 @@ export async function create_server(options: ServerOptions): Promise<void> {
         // URI-scoped config (a scoped backwardDependencies override must not
         // be re-synced under the global mode).
         const closed_document_settings = document_settings.get(e.document.uri);
-        document_settings.delete(e.document.uri);
+        drop_document_settings(e.document.uri);
         document_store.close(e.document.uri);
         debounce_manager.on_close(e.document.uri);
+        run_held_revalidations(e.document.uri);
         workspace_indexer?.clear_buffer_directives(e.document.uri);
         if (diagnostics_provider) {
             diagnostics_provider.on_document_closed(e.document.uri);
@@ -1883,7 +1978,7 @@ export async function create_server(options: ServerOptions): Promise<void> {
                 // entries for closed documents accumulate.
                 if (closed_document_settings === undefined &&
                     documents.get(e.document.uri) === undefined) {
-                    document_settings.delete(e.document.uri);
+                    drop_document_settings(e.document.uri);
                 }
                 const my_applied = await scope_resolver
                     .resync_backward_directive_dependencies_from_disk(
@@ -2023,12 +2118,24 @@ export async function create_server(options: ServerOptions): Promise<void> {
     });
     const working_directory_handler = create_get_working_directory_handler(handler_deps);
 
-    connection.onCompletion(completion_handler);
+    const ahead_of_diagnostics = <
+        P extends { textDocument: { uri: string } }, R
+    >(
+        handler: (params: P, token?: CancellationToken) => Promise<R>
+    ) => (params: P, token: CancellationToken): Promise<R> =>
+        debounce_manager.run_request(
+            params.textDocument.uri,
+            () => handler(params, token)
+        );
+
+    connection.onCompletion(ahead_of_diagnostics(completion_handler));
     connection.onCompletionResolve(create_completion_resolve_handler());
-    connection.onHover(hover_handler);
-    connection.onDefinition(definition_handler);
-    connection.onReferences(references_handler);
-    connection.onDocumentSymbol(document_symbol_handler);
+    connection.onHover(ahead_of_diagnostics(hover_handler));
+    connection.onDefinition(ahead_of_diagnostics(definition_handler));
+    connection.onReferences(ahead_of_diagnostics(references_handler));
+    connection.onDocumentSymbol(
+        ahead_of_diagnostics(document_symbol_handler)
+    );
     connection.onWorkspaceSymbol(workspace_symbol_handler);
     connection.onDocumentFormatting(formatting_handler);
     connection.onDocumentRangeFormatting(range_formatting_handler);
