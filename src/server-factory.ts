@@ -172,14 +172,27 @@ function create_transport_connection(transport: TransportType): Connection {
         };
         process.stdin.on('end', exit_with_client);
         process.stdin.on('close', exit_with_client);
-        // Nor can it serve a client that has stopped reading. The
-        // library waits for a `close`, which Bun never sends here, and
-        // meanwhile logs each failed write with another write.
-        process.stdout.on('error', exit_with_client);
         const reader = new StreamMessageReader(process.stdin);
         const writer = restore_spellings(
             new StreamMessageWriter(process.stdout)
         );
+        // Nor can it serve a client that has stopped reading. The
+        // library waits for stdout to close, which Bun never reports,
+        // and meanwhile logs each failed write with another write. Only
+        // the write itself fails in every runtime: Bun 1.3 sends no
+        // `error` either.
+        const write = writer.write.bind(writer);
+        writer.write = async (message) => {
+            try {
+                await write(message);
+            } catch (error) {
+                // A message that can't be encoded has no code.
+                if ((error as NodeJS.ErrnoException).code !== undefined) {
+                    exit_with_client();
+                }
+                throw error;
+            }
+        };
         return transport === 'stdio'
             // Standalone usage
             ? createConnection(reader, writer, connection_options)
