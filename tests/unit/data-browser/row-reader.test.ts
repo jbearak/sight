@@ -14,7 +14,12 @@ import {
     WorkerPageReader,
     type PageRead,
 } from '../../../client/src/data-browser/row-reader';
-import type { CellValue } from '../../../client/src/data-browser/types';
+import type {
+    CellValue,
+    MetadataMessage,
+} from '../../../client/src/data-browser/types';
+import { width_hints_from_lengths } from '../../../client/src/data-browser/webview/column-tiles';
+import { collect_sampled_value_width_hints } from '../../../client/src/data-browser/webview/grid-model';
 
 /** A page with its follow-up cells, if any, filled in. */
 async function complete(
@@ -203,5 +208,96 @@ describe('WorkerPageReader', () => {
             my_error = my_err;
         }
         expect((my_error as Error).name).toBe('AbortError');
+    });
+});
+
+describe('reads for column tiles', () => {
+    /** Labelled bytes, a double, a strN and two strLs, far apart. */
+    const THE_COLUMNS = [2, 3, 400, 450, 495, 499];
+
+    function open_reader(): WorkerPageReader {
+        return new WorkerPageReader({
+            script_path: READER_PATH,
+            fd: the_fd,
+            identity: file_identity(fs.fstatSync(the_fd)),
+        });
+    }
+
+    it('gives the listed columns of a page, strLs after the rest', async () => {
+        const my_reader = open_reader();
+        try {
+            for (const my_rows of [
+                { start: 40, count: 20 },
+                { rows: new Uint32Array([1900, 3, 77]) },
+            ]) {
+                const my_whole = await complete(
+                    await my_reader.read_page(my_rows, 0, the_source.nvar), 0
+                );
+                const my_page = await new InProcessPageReader(the_source)
+                    .read_page(my_rows, 0, 0, THE_COLUMNS);
+                expect(my_page.rows).toEqual(my_whole.map(my_row =>
+                    THE_COLUMNS.map(my_col => my_row[my_col])));
+            }
+        } finally {
+            await my_reader.dispose();
+        }
+        // A new reader has no strL index yet, so the strLs come later,
+        // by variable, not by place in the page.
+        const my_new_reader = open_reader();
+        try {
+            const my_read = await my_new_reader.read_page(
+                { start: 0, count: 5 }, 0, 0, THE_COLUMNS
+            );
+            expect(my_read.rows[0].map(my_cell => my_cell.pending ?? false))
+                .toEqual([false, false, false, false, true, true]);
+            expect((await my_read.rest)?.columns).toEqual([495, 499]);
+        } finally {
+            await my_new_reader.dispose();
+        }
+    });
+
+    it('measures the default widths that whole rows give', async () => {
+        const my_reader = open_reader();
+        const the_columns = the_source.column_range();
+        const metadata = {
+            variables: the_source.variables.map(my_v => {
+                const my_table = the_source.value_label_tables
+                    .get(my_v.value_label_name);
+                return {
+                    ...my_v,
+                    has_value_labels: my_table !== undefined,
+                    value_labels: my_table && Object.fromEntries(my_table),
+                };
+            }),
+        } as unknown as MetadataMessage;
+        try {
+            for (const my_rows of [
+                { start: 0, count: 24 },
+                { start: 1990, count: 24 },
+                { rows: Uint32Array.from({ length: 24 }, (_, i) => i * 71) },
+            ]) {
+                const my_page = await complete(
+                    await my_reader.read_page(my_rows, 0, the_source.nvar), 0
+                );
+                const my_lengths = await my_reader.read_text_lengths(
+                    my_rows, the_columns
+                );
+                expect(await new InProcessPageReader(the_source)
+                    .read_text_lengths(my_rows, the_columns))
+                    .toEqual(my_lengths);
+                for (const show_labels of [false, true]) {
+                    for (const show_formats of [false, true]) {
+                        expect(width_hints_from_lengths(
+                            metadata, my_lengths, show_labels, show_formats
+                        )).toEqual(collect_sampled_value_width_hints(
+                            metadata, new Map([[0, my_page]]),
+                            show_labels, show_formats
+                        ));
+                    }
+                }
+            }
+        } finally {
+            await my_reader.dispose();
+        }
     });
 });

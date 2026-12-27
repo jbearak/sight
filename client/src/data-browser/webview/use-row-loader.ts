@@ -27,9 +27,22 @@ import type {
     SortKey,
     SortState,
     SortStatusMessage,
+    TextLengthsMessage,
     WebviewMessage,
 } from '../types.js';
 import { EMPTY_FILTER, EMPTY_SORT } from '../types.js';
+import {
+    get_tile_cell,
+    patch_tiles,
+    split_into_tiles,
+    tile_grid_for,
+    tile_variables,
+    TileLedger,
+    WIDTH_SAMPLE_ROWS,
+    with_text_lengths,
+    type TextLengths,
+    type TileGrid,
+} from './column-tiles.js';
 import {
     get_needed_page_starts,
     PAGE_SIZE,
@@ -57,6 +70,13 @@ import {
  */
 export const RESTORE_DEBOUNCE_MS = 200;
 
+/**
+ * How long the grid rests before the default column widths of a file
+ * read in column tiles are measured again, on rows above those they were
+ * measured on. The first measurement of an order doesn't wait.
+ */
+export const WIDTH_REST_MS = 150;
+
 /** Which saved preferences a restore is reapplying. */
 export interface RestorePendingState {
     restore_id: number;
@@ -79,8 +99,17 @@ interface VsCodeApi {
 export interface UseRowLoaderResult {
     metadata: MetadataMessage | null;
     ensure_rows: (start_row: number, end_row: number) => void;
-    get_row: (row_index: number) => CellValue[] | undefined;
+    /** The cell of variable `var_index`; undefined if not loaded. */
+    get_cell: (
+        row_index: number,
+        var_index: number
+    ) => CellValue | undefined;
+    /** Loaded rows by page start; by `tile_key` with a `tile_grid`. */
     pages: Map<number, CellValue[][]>;
+    /** How pages are split into column tiles; null if they hold rows. */
+    tile_grid: TileGrid | null;
+    /** What the host measured for default widths, with a `tile_grid`. */
+    text_lengths: TextLengths | null;
     vscode_api: VsCodeApi;
     sort: SortState;
     sort_pending: boolean;
@@ -91,7 +120,14 @@ export interface UseRowLoaderResult {
     apply_filter: (entries: FilterEntry[], labels_on: boolean) => void;
     histograms: Map<number, HistogramBin[]>;
     request_histogram: (col_index: number) => void;
-    update_viewport: (start_row: number, end_row: number) => void;
+    /** `tiles`: the column tiles on screen, with a `tile_grid`. */
+    update_viewport: (
+        start_row: number,
+        end_row: number,
+        tiles: number[]
+    ) => void;
+    /** Other column tiles are on screen in the same rows: load them. */
+    show_tiles: (tiles: number[]) => void;
     // Non-null (after the debounce) while a saved sort/filter is being
     // reapplied on open and the grid is not yet showing.
     restore_pending: RestorePendingState | null;
@@ -145,6 +181,7 @@ type IncomingMessage =
     | RowsStaleMessage
     | RowCellsMessage
     | FullTextMessage
+    | TextLengthsMessage
     | CopyRowsMessage
     | FileChangedMessage;
 
@@ -212,9 +249,14 @@ export function use_row_loader(): UseRowLoaderResult {
     );
     // Last visible window [start, end), kept in a ref so the message
     // handler (registered once) can re-request it after a sort lands.
-    const viewport_ref = useRef<{ start: number; end: number }>({
+    const viewport_ref = useRef<{
+        start: number;
+        end: number;
+        tiles: number[];
+    }>({
         start: 0,
         end: 0,
+        tiles: [],
     });
 
     // Dismiss the saved-preference restore banner (timer + state). Used
@@ -249,6 +291,27 @@ export function use_row_loader(): UseRowLoaderResult {
     // re-creating callbacks; the default covers pre-metadata calls.
     const page_size_ref = useRef<number>(PAGE_SIZE);
 
+    // A file with many variables: its pages are read in column tiles,
+    // and `pages` is keyed by tile (column-tiles.ts). Null otherwise,
+    // and then none of the tile state below is used.
+    const [tile_grid, set_tile_grid] = useState<TileGrid | null>(null);
+    const tiles_ref = useRef<{
+        grid: TileGrid;
+        ledger: TileLedger;
+        /** The host view every loaded tile was read in. */
+        view: number | null;
+    } | null>(null);
+    const [text_lengths, set_text_lengths] =
+        useState<TextLengths | null>(null);
+    // The measurement for the default widths: the first row it was asked
+    // for in this order, its request, and the timer of a next one.
+    const widths_ref = useRef<{
+        start: number | null;
+        request_id: string;
+        timer: ReturnType<typeof setTimeout> | null;
+    }>({ start: null, request_id: '', timer: null });
+    const next_widths_id = useRef(0);
+
     const request_page = useCallback(
         (page_start: number) => {
             const request_id = pending_pages.current.track(page_start);
@@ -261,6 +324,77 @@ export function use_row_loader(): UseRowLoaderResult {
         },
         [vscode_api]
     );
+
+    const reset_widths = useCallback(() => {
+        const my_widths = widths_ref.current;
+        if (my_widths.timer !== null) clearTimeout(my_widths.timer);
+        widths_ref.current = { start: null, request_id: '', timer: null };
+    }, []);
+
+    /**
+     * Have the host measure the default column widths, as they would be
+     * sampled from whole rows: on the first rows of the first page shown
+     * in this order. A page further up moves the sample, once the grid
+     * rests.
+     */
+    const measure_widths = useCallback((page_start: number) => {
+        const my_widths = widths_ref.current;
+        if (my_widths.start !== null && page_start >= my_widths.start) {
+            return;
+        }
+        const ask = (): void => {
+            my_widths.timer = null;
+            my_widths.request_id = `widths-${next_widths_id.current++}`;
+            vscode_api.postMessage({
+                type: 'requestTextLengths',
+                request_id: my_widths.request_id,
+                start: my_widths.start ?? 0,
+                count: WIDTH_SAMPLE_ROWS,
+            });
+        };
+        const is_first = my_widths.start === null;
+        my_widths.start = page_start;
+        if (my_widths.timer !== null) clearTimeout(my_widths.timer);
+        if (is_first) ask();
+        else my_widths.timer = setTimeout(ask, WIDTH_REST_MS);
+    }, [vscode_api]);
+
+    /** The pages the viewport's rows are in; none before there is one. */
+    const viewport_page_starts = useCallback((): number[] => {
+        const { start, end } = viewport_ref.current;
+        return end > start
+            ? get_needed_page_starts(start, end, page_size_ref.current)
+            : [];
+    }, []);
+
+    /**
+     * Ask for the tiles on screen that aren't loaded. While two screens'
+     * requests are unanswered, nothing: every reply comes back here, for
+     * what is on screen by then. So a drag over a slow connection loads
+     * where it stops, not all that it passed.
+     */
+    const request_missing_tiles = useCallback(() => {
+        const my_tiles = tiles_ref.current;
+        const the_page_starts = viewport_page_starts();
+        if (!my_tiles || the_page_starts.length === 0) return;
+        const is_held =
+            my_tiles.ledger.waiting_count >= 2 * the_page_starts.length;
+        for (const my_page_start of is_held ? [] : the_page_starts) {
+            const my_request = my_tiles.ledger.ask(
+                my_page_start, viewport_ref.current.tiles
+            );
+            if (!my_request) continue;
+            vscode_api.postMessage({
+                type: 'requestRows',
+                start: my_page_start,
+                count: page_size_ref.current,
+                columns: tile_variables(my_tiles.grid, my_request.tiles),
+                request_id: my_request.request_id,
+            });
+        }
+        // After the cells, so that they don't wait for it.
+        measure_widths(the_page_starts[0]);
+    }, [vscode_api, measure_widths, viewport_page_starts]);
 
     useEffect(() => {
         pages_ref.current = pages;
@@ -290,6 +424,17 @@ export function use_row_loader(): UseRowLoaderResult {
     // row read under the old order is discarded host-side.
     const reset_pages_and_refetch_viewport = useCallback(() => {
         const my_pages = new Map<number, CellValue[][]>();
+        if (tiles_ref.current) {
+            tiles_ref.current.ledger.clear();
+            tiles_ref.current.view = null;
+            pages_ref.current = my_pages;
+            order_version_ref.current += 1;
+            set_pages(my_pages);
+            // The old order's widths stay until the new one's arrive.
+            reset_widths();
+            request_missing_tiles();
+            return;
+        }
         const my_loaded_page_starts = pages_ref.current.keys();
         const my_viewport = viewport_ref.current;
         const the_page_starts = page_starts_to_refetch({
@@ -306,7 +451,11 @@ export function use_row_loader(): UseRowLoaderResult {
         for (const my_start of the_page_starts) {
             request_page(my_start);
         }
-    }, [request_page]);
+    }, [
+        request_page,
+        reset_widths,
+        request_missing_tiles,
+    ]);
 
     useEffect(() => {
         function on_message(event: MessageEvent) {
@@ -352,6 +501,15 @@ export function use_row_loader(): UseRowLoaderResult {
                 pages_ref.current = my_pages;
                 order_version_ref.current += 1;
                 page_size_ref.current = my_msg.page_size ?? PAGE_SIZE;
+                const my_grid = tile_grid_for(my_msg);
+                tiles_ref.current = my_grid && {
+                    grid: my_grid,
+                    ledger: new TileLedger(my_grid),
+                    view: null,
+                };
+                set_tile_grid(my_grid);
+                reset_widths();
+                set_text_lengths(null);
                 set_metadata(my_msg);
                 set_pages(my_pages);
                 pending_pages.current.clear();
@@ -364,6 +522,88 @@ export function use_row_loader(): UseRowLoaderResult {
                 set_nobs_effective(undefined);
                 set_histograms(new Map());
                 requested_histograms.current.clear();
+                return;
+            }
+
+            const my_tiles = tiles_ref.current;
+            if (my_msg.type === 'rowData' && my_tiles) {
+                const my_request = my_tiles.ledger.settle(my_msg.request_id);
+                if (!my_request) return;
+                const my_view = my_msg.view_generation;
+                // The host serves another order than the tiles loaded: a
+                // sort replaced by a newer one that is still running. A
+                // row must not mix two orders, so the older tiles go.
+                const is_new_order =
+                    my_tiles.view !== null && my_tiles.view !== my_view;
+                my_tiles.view = my_view;
+                const my_loaded = split_into_tiles(
+                    my_tiles.grid, my_request, my_msg.rows
+                );
+                for (const my_rows of my_loaded.values()) {
+                    page_views.current.set(my_rows, my_view);
+                }
+                set_pages(my_previous => {
+                    const my_next = new Map(
+                        is_new_order ? [] : my_previous
+                    );
+                    for (const [my_key, my_rows] of my_loaded) {
+                        my_next.set(my_key, my_rows);
+                    }
+                    pages_ref.current = my_next;
+                    return my_next;
+                });
+                if (is_new_order) {
+                    my_tiles.ledger.keep_only(my_msg.request_id);
+                    order_version_ref.current += 1;
+                    reset_widths();
+                }
+                request_missing_tiles();
+                timing.on_rows();
+                return;
+            }
+
+            if (my_msg.type === 'rowCells' && my_tiles) {
+                set_pages(my_previous => {
+                    const my_next = patch_tiles(
+                        my_tiles.grid,
+                        my_previous,
+                        my_msg,
+                        my_key => my_tiles.ledger.is_from(
+                            my_key, my_msg.request_id
+                        ),
+                        (my_before, my_after) => {
+                            const my_view =
+                                page_views.current.get(my_before);
+                            if (my_view !== undefined) {
+                                page_views.current.set(my_after, my_view);
+                            }
+                        }
+                    );
+                    pages_ref.current = my_next;
+                    return my_next;
+                });
+                return;
+            }
+
+            if (my_msg.type === 'rowsStale' && my_tiles) {
+                // As below: ask again for what is still on screen, but
+                // not for tiles that can't be read.
+                if (my_msg.failed) {
+                    my_tiles.ledger.settle(my_msg.request_id);
+                } else {
+                    my_tiles.ledger.release(my_msg.request_id);
+                }
+                request_missing_tiles();
+                return;
+            }
+
+            if (my_msg.type === 'textLengths') {
+                if (my_msg.request_id !== widths_ref.current.request_id) {
+                    return;
+                }
+                set_text_lengths(my_previous =>
+                    with_text_lengths(my_previous, my_msg)
+                );
                 return;
             }
 
@@ -586,6 +826,7 @@ export function use_row_loader(): UseRowLoaderResult {
                 clearTimeout(restore_timer.current);
                 restore_timer.current = null;
             }
+            reset_widths();
         };
     }, [
         vscode_api,
@@ -595,6 +836,8 @@ export function use_row_loader(): UseRowLoaderResult {
         set_pending_sort_state,
         set_pending_filter_state,
         request_page,
+        reset_widths,
+        request_missing_tiles,
     ]);
 
     const cancel_restore = useCallback(() => {
@@ -612,6 +855,10 @@ export function use_row_loader(): UseRowLoaderResult {
     }, [vscode_api]);
 
     function ensure_rows(start_row: number, end_row: number) {
+        if (tiles_ref.current) {
+            request_missing_tiles();
+            return;
+        }
         const the_page_starts = get_needed_page_starts(
             start_row,
             end_row,
@@ -630,28 +877,52 @@ export function use_row_loader(): UseRowLoaderResult {
     }
 
     const update_viewport = useCallback(
-        (start_row: number, end_row: number) => {
+        (start_row: number, end_row: number, tiles: number[]) => {
             viewport_ref.current = {
                 start: start_row,
                 end: end_row,
+                tiles,
             };
         },
         []
     );
 
-    function get_row(row_index: number): CellValue[] | undefined {
+    const show_tiles = useCallback((tiles: number[]) => {
+        viewport_ref.current = { ...viewport_ref.current, tiles };
+        request_missing_tiles();
+    }, [request_missing_tiles]);
+
+    function get_cell(
+        row_index: number,
+        var_index: number
+    ): CellValue | undefined {
         const my_page_size = page_size_ref.current;
         const my_page_start = Math.floor(row_index / my_page_size)
             * my_page_size;
+        if (tile_grid) {
+            return get_tile_cell(
+                tile_grid,
+                pages,
+                my_page_start,
+                row_index - my_page_start,
+                var_index
+            );
+        }
         const my_page = pages.get(my_page_start);
         if (!my_page) {
             return undefined;
         }
-        return my_page[row_index - my_page_start];
+        return my_page[row_index - my_page_start]?.[var_index];
     }
 
     /** The host view row `row_index`'s page was read in, if loaded. */
     function get_row_view(row_index: number): number | undefined {
+        if (tile_grid) {
+            // Every tile was read in one view, whichever rows it has: a
+            // copy of cells not loaded must match those on screen.
+            const [my_tile] = pages.values();
+            return my_tile && page_views.current.get(my_tile);
+        }
         const my_page_size = page_size_ref.current;
         const my_page_start = Math.floor(row_index / my_page_size)
             * my_page_size;
@@ -755,8 +1026,10 @@ export function use_row_loader(): UseRowLoaderResult {
     return {
         metadata,
         ensure_rows,
-        get_row,
+        get_cell,
         pages,
+        tile_grid,
+        text_lengths,
         vscode_api,
         sort: visible_sort,
         sort_pending: visible_sort_pending,
@@ -768,6 +1041,7 @@ export function use_row_loader(): UseRowLoaderResult {
         histograms,
         request_histogram,
         update_viewport,
+        show_tiles,
         restore_pending,
         restore_cancelling,
         cancel_restore,

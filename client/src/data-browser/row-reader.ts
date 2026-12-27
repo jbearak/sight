@@ -12,7 +12,7 @@
  */
 
 import { Worker } from 'worker_threads';
-import { format_page } from './cell-format.js';
+import { format_page, longest_texts } from './cell-format.js';
 import {
     ComputeAbortError,
     FileChangedError,
@@ -48,12 +48,24 @@ export interface PageRead {
 }
 
 export interface PageReader {
-    /** Cells of columns `[col_start, col_end)` for `rows`, for the grid. */
+    /**
+     * Cells of columns `[col_start, col_end)` for `rows`, for the grid;
+     * with `columns`, of those variables instead, in that order.
+     */
     read_page(
         rows: PageRows,
         col_start: number,
-        col_end: number
+        col_end: number,
+        columns?: readonly number[]
     ): Promise<PageRead>;
+    /**
+     * The longest text of each of `columns` in `rows`, a list for each
+     * `text_length_mode` (grid-model.ts).
+     */
+    read_text_lengths(
+        rows: PageRows,
+        columns: readonly number[]
+    ): Promise<number[][]>;
     /** Whole text of strLs a page sent as previews. */
     read_full_text(cells: CellAddress[]): Promise<string[]>;
     /** Stop reading; true when no read can still touch the descriptor. */
@@ -67,9 +79,11 @@ export class InProcessPageReader implements PageReader {
     async read_page(
         rows: PageRows,
         col_start: number,
-        col_end: number
+        col_end: number,
+        columns?: readonly number[]
     ): Promise<PageRead> {
-        const the_columns = this.source.column_range(col_start, col_end);
+        const the_columns = columns
+            ?? this.source.column_range(col_start, col_end);
         return {
             rows: format_page(
                 this.source,
@@ -78,6 +92,17 @@ export class InProcessPageReader implements PageReader {
             ),
             rest: null,
         };
+    }
+
+    async read_text_lengths(
+        rows: PageRows,
+        columns: readonly number[]
+    ): Promise<number[][]> {
+        return longest_texts(
+            this.source,
+            this.source.read_page(rows, columns),
+            columns
+        );
     }
 
     async read_full_text(cells: CellAddress[]): Promise<string[]> {
@@ -125,11 +150,12 @@ export class WorkerPageReader implements PageReader {
     async read_page(
         rows: PageRows,
         col_start: number,
-        col_end: number
+        col_end: number,
+        columns?: readonly number[]
     ): Promise<PageRead> {
         let my_rest: Promise<CellPatch> | null = null;
         const my_reply = await this.request(
-            { kind: 'page', rows, col_start, col_end },
+            { kind: 'page', rows, col_start, col_end, columns },
             my_pending => {
                 my_rest = new Promise<CellPatch>((resolve, reject) => {
                     my_pending.rest = { resolve, reject };
@@ -143,6 +169,16 @@ export class WorkerPageReader implements PageReader {
             rows: my_reply.kind === 'page' ? my_reply.rows : [],
             rest: my_rest,
         };
+    }
+
+    read_text_lengths(
+        rows: PageRows,
+        columns: readonly number[]
+    ): Promise<number[][]> {
+        return this.request({ kind: 'textLengths', rows, columns })
+            .then(my_reply =>
+                my_reply.kind === 'textLengths' ? my_reply.lengths : []
+            );
     }
 
     read_full_text(cells: CellAddress[]): Promise<string[]> {

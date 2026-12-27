@@ -620,6 +620,16 @@ the 1b row above. What shipped, and what moved:
   place stops the panel serving the file, with a banner and a message. A
   file replaced at its path keeps showing the opened snapshot; the path
   watcher and Reload prompt are not built.
+- **Column tiles (added 2026-12-25).** With more than 200 variables
+  (`MAX_WHOLE_ROW_COLUMNS`), the webview asks for a page's cells in tiles
+  of 32 variables, only those on screen and 8 columns beside them
+  (`webview/column-tiles.ts`). Pages keep their row size, and narrower
+  files keep whole rows. One request lists all the tiles a page lacks,
+  since the reader reads whole records whatever columns are asked for.
+  Default column widths came from the first 24 rows loaded; now the
+  reader measures those rows for every variable (`requestTextLengths`)
+  and sends lengths, not cells. A row never mixes two orders: a tile from
+  a newer view drops the older ones.
 - **No host page cache.** The 10-page host cache is gone: reads are off
   the host and take milliseconds, and the webview caches pages.
 - `reader-bench.ts` is removed: it compared 0.6 with the unpublished 1.0,
